@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright 2026, Arm Limited and/or its affiliates.
 # SPDX-License-Identifier: Apache-2.0
-"""Hatch build hook to download vendored artifacts at build time."""
+"""Prepare package metadata and native vendor inputs for the runtime build hook."""
 
 from __future__ import annotations
 
@@ -8,18 +8,14 @@ import hashlib
 import importlib.machinery
 import json
 import os
-import platform
 import re
 import subprocess
 import sys
 import sysconfig
-import tarfile
 import urllib.request
 from pathlib import Path
 from string import Template
-from typing import Literal, TypedDict
 
-from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 from hatchling.metadata.plugin.interface import MetadataHookInterface
 from packaging import tags
 
@@ -101,30 +97,6 @@ class MetadataHook(MetadataHookInterface):
             "text": readme,
         }
 
-
-class ArtifactSpec(TypedDict):
-    """Spec describing a vendored artifact."""
-
-    vendor_dir: Path
-    type: Literal["tar", "whl"]
-    sha256_by_platform: dict[str, str]
-    executable_by_platform: dict[str, str]
-
-
-ARTIFACTS: dict[str, ArtifactSpec] = {
-    "graph-compiler-performance-estimator": {
-        "vendor_dir": Path("mlia/_vendor/artifacts/nx-performance-estimator"),
-        "type": "tar",
-        "sha256_by_platform": {
-            "Linux": ".sha256.linux",
-            "Windows": ".sha256.windows",
-        },
-        "executable_by_platform": {
-            "Linux": "graph-compiler-performance-estimator",
-            "Windows": "graph-compiler-performance-estimator.exe",
-        },
-    }
-}
 
 VGF_BUILD_DIR = Path(".native/build")
 MINIMUM_GLIBC = (2, 39)  # Ubuntu 24.04
@@ -210,47 +182,6 @@ def _read_expected_sha256(path: Path) -> tuple[str, str]:
     return parts[0], parts[1]
 
 
-def _platform_sha256_filename(spec: ArtifactSpec) -> str:
-    current_platform = platform.system()
-    try:
-        return spec["sha256_by_platform"][current_platform]
-    except KeyError as exc:
-        supported = ", ".join(sorted(spec["sha256_by_platform"]))
-        raise RuntimeError(
-            f"Unsupported platform '{current_platform}'. Supported platforms: {supported}."
-        ) from exc
-
-
-def _validate_estimator_archive(path: Path, spec: ArtifactSpec) -> None:
-    """Validate the platform-specific NX estimator archive layout."""
-    current_platform = platform.system()
-    try:
-        executable = spec["executable_by_platform"][current_platform]
-    except KeyError as exc:
-        supported = ", ".join(sorted(spec["executable_by_platform"]))
-        raise RuntimeError(
-            f"Unsupported platform '{current_platform}'. Supported platforms: {supported}."
-        ) from exc
-
-    try:
-        with tarfile.open(path, "r:gz") as archive:
-            members = {
-                member.name.removeprefix("./"): member
-                for member in archive.getmembers()
-            }
-    except (OSError, tarfile.TarError) as exc:
-        raise RuntimeError(f"Invalid NX estimator archive: {path}.") from exc
-    member = members.get(executable)
-    if member is None or not member.isfile() or member.size == 0:
-        raise RuntimeError(
-            f"NX estimator archive is missing required executable: {executable}."
-        )
-    if current_platform != "Windows" and member.mode & 0o111 == 0:
-        raise RuntimeError(
-            f"NX estimator archive executable is not executable: {executable}."
-        )
-
-
 def _file_sha256(path: Path) -> str:
     hasher = hashlib.sha256()
     with path.open("rb") as handle:
@@ -304,72 +235,3 @@ def _load_vendor_urls() -> dict[str, str]:
     if not isinstance(data, dict):
         raise RuntimeError(f"{ENV_URLS} must be a JSON object mapping keys to URLs.")
     return data
-
-
-class CustomBuildHook(BuildHookInterface):
-    """Build native bindings and download vendored artifacts before packaging."""
-
-    def initialize(self, version: str, build_data: dict) -> None:
-        """Prepare native and downloaded artifacts for the selected target."""
-        del version
-        force_include: dict[str, str] = build_data.setdefault("force_include", {})
-
-        root = Path(self.root)
-        if getattr(self, "target_name", "wheel") == "wheel":
-            if platform.system() == "Linux":
-                build_data["tag"] = _linux_wheel_tag()
-            vgfpy = _build_vgfpy(root)
-            force_include[str(vgfpy.relative_to(root))] = (
-                f"mlia/_vendor/neural_technology/{vgfpy.name}"
-            )
-            build_data["pure_python"] = False
-            build_data["infer_tag"] = True
-
-        src_root = root / "src"
-        base_root = src_root if (src_root / "mlia").exists() else root
-        alt_root = root if base_root is src_root else src_root
-
-        urls = _load_vendor_urls()
-        for key, spec in ARTIFACTS.items():
-            sha256_filename = _platform_sha256_filename(spec)
-            vendor_dir = base_root / spec["vendor_dir"]
-            sha_path = vendor_dir / sha256_filename
-            if not sha_path.exists():
-                alt_vendor_dir = alt_root / spec["vendor_dir"]
-                alt_sha = alt_vendor_dir / sha256_filename
-                if alt_sha.exists():
-                    vendor_dir = alt_vendor_dir
-                    sha_path = alt_sha
-                else:
-                    raise FileNotFoundError(f"Missing sha256 file: {sha_path}")
-            expected_sha, expected_name = _read_expected_sha256(sha_path)
-            archive_path = vendor_dir / expected_name
-            target_rel = f"mlia/_vendor/artifacts/{vendor_dir.name}/{expected_name}"
-            try:
-                source_rel = archive_path.relative_to(root)
-            except ValueError:
-                try:
-                    source_rel = archive_path.relative_to(src_root)
-                except ValueError:
-                    source_rel = archive_path
-            force_include[str(source_rel)] = target_rel
-
-            if archive_path.exists():
-                actual_sha = _file_sha256(archive_path)
-                if actual_sha == expected_sha:
-                    _validate_estimator_archive(archive_path, spec)
-                    continue
-                archive_path.unlink()
-
-            url = urls.get(key)
-            if not url:
-                raise RuntimeError(
-                    f"Missing vendor URL for '{key}'. Set {ENV_URLS} with a "
-                    "JSON map including this key."
-                )
-
-            if spec["type"] not in {"whl", "tar"}:
-                raise RuntimeError(f"Unsupported vendor artifact type: {spec['type']}")
-
-            _download_and_verify(url, archive_path, expected_sha)
-            _validate_estimator_archive(archive_path, spec)

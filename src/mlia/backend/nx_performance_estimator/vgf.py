@@ -11,22 +11,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-# Use our pinned VGF 0.10.0 binding: upstream encoders can emit VGF 0.5.0,
-# which GCPE cannot read. Its private namespace also avoids upstream collisions.
-from mlia._vendor.neural_technology import vgfpy  # type: ignore[import-untyped]
-
-from mlia.backend.nx_performance_estimator.debug_info import SpirvDebugNameMap
-from mlia.backend.nx_performance_estimator.debug_info import read_vgf_spirv_debug_names
+import mlia.core.output_schema as schema
+from mlia.backend.nx_performance_estimator.debug_info import (
+    SpirvDebugNameMap,
+    read_vgf_spirv_debug_names,
+)
 from mlia.backend.nx_performance_estimator.provenance import (
     source_provenance_from_api_label,
 )
-import mlia.core.output_schema as schema
 from mlia.nx_utils.boundaries.filesystem import (
     ensure_user_output_directory,
     mapped_file_view,
     write_user_output_binary,
 )
 from mlia.utils.misc import summarize_list
+
+vgfpy: Any = None  # Imported only when native VGF decoding is requested.
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +62,9 @@ class GCPEVGFSegments(list[GCPEVGFSegment]):
         self.skipped_compute_segments = skipped_compute_segments or []
 
 
-def for_each_vgf_op(path: Path, callback: Callable[[int, bytes], None]) -> None:
+def _for_each_vgf_op(
+    path: Path, callback: Callable[[int, bytes], None], reader: Any
+) -> None:
     """Call ``callback(segment_index, op_bytes)`` for every SPIR-V instruction.
 
     Visit all segments in model-sequence order, including compute segments.
@@ -77,7 +79,7 @@ def for_each_vgf_op(path: Path, callback: Callable[[int, bytes], None]) -> None:
     if path.stat().st_size == 0:
         raise ValueError(f"Invalid empty VGF file: {path}")
     with mapped_file_view(path) as data:
-        decoded = _decode_vgf(data, vgfpy, path)
+        decoded = _decode_vgf(data, reader, path)
         for segment_index in range(decoded.sequence.modelSequenceTableSize()):
             module_index = decoded.sequence.getSegmentModuleIndex(segment_index)
             if not decoded.modules.isSPIRV(
@@ -119,12 +121,12 @@ def prepare_gcpe_compatible_vgfs(path: Path, output_dir: Path) -> GCPEVGFSegment
     file. For multi-segment VGFs this decodes the original VGF and writes one
     temporary single-segment wrapper VGF per graph segment.
     """
-    return _prepare_gcpe_compatible_vgfs(path, output_dir, vgfpy)
+    return _prepare_gcpe_compatible_vgfs(path, output_dir, _reader())
 
 
 def validate_gcpe_compatible_vgf(path: Path) -> None:
     """Validate that a VGF can be converted into GCPE-compatible inputs."""
-    _validate_gcpe_compatible_vgf(path, vgfpy)
+    _validate_gcpe_compatible_vgf(path, _reader())
 
 
 def _prepare_gcpe_compatible_vgfs(
@@ -589,3 +591,38 @@ def _view_to_bytes(view: Any) -> bytes:
     if view is None:
         return b""
     return bytes(view)
+
+
+def _reader() -> Any:
+    """Load the legacy reader only when no managed runtime is selected."""
+    global vgfpy
+    if vgfpy is None:
+        import importlib
+
+        try:
+            vgfpy = importlib.import_module("mlia._vendor.neural_technology.vgfpy")
+        except ModuleNotFoundError:
+            vgfpy = importlib.import_module("vgfpy")
+    return vgfpy
+
+
+def for_each_vgf_op(path: Path, callback: Callable[[int, bytes], None]) -> None:
+    """Read native instructions when executing the legacy local toolchain."""
+    _for_each_vgf_op(path, callback, _reader())
+
+
+def for_each_collected_instruction(
+    path: Path, callback: Callable[[int, bytes], None]
+) -> None:
+    """Read extracted instructions without importing the native VGF reader."""
+    with path.open("rb") as stream:
+        while header := stream.read(4):
+            if len(header) != 4:
+                raise ValueError("Truncated SPIR-V instruction")
+            words = struct.unpack("<I", header)[0] >> 16
+            if words < 1:
+                raise ValueError("Invalid SPIR-V instruction length")
+            operands = stream.read((words - 1) * 4)
+            if len(operands) != (words - 1) * 4:
+                raise ValueError("Truncated SPIR-V operands")
+            callback(0, header + operands)

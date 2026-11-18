@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright 2026, Arm Limited and/or its affiliates.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version = 1
+id = "arm/nx-pte"
+backend = "nx-performance-estimator"
+inputs = ["pte"]
+default = true
+
+[stages.convert]
+operation = "pytorch/pte-to-delegate"
+runtime = "arm/pytorch/public@{version}"
+provider_package = "mlia-converters-pytorch"
+
+[stages.execute]
+operation = "nx/execute"
+runtime = "arm/nx/public@{version}"
+provider_package = "mlia-neural-technology"

@@ -242,6 +242,15 @@ uv run pre-commit run --all-files
 
 Build the package:
 
+`uv build` builds the NX worker package from `runtime/nx/pyproject.toml` and
+embeds it in the frontend wheel. `runtime/prepare.py` obtains the vendor inputs
+and checks their hashes. A build from a checkout needs access to the configured
+vendor download locations and a C++ compiler. Set `VENDORED_ARTIFACTS_URLS` to
+the supplied URL mapping; authenticated downloads use `UV_INDEX_INTERNAL_USERNAME`
+and `UV_INDEX_INTERNAL_PASSWORD`. `uv` installs the Python build requirements,
+including CMake. Vendor inputs and their license terms are kept under
+`src/mlia/_vendor/`.
+
 ```bash
 uv build
 ```
@@ -304,3 +313,14 @@ any Arm Tools shall be limited as set out therein.
 - PyTorch and ExecuTorch are trademarks of The Linux Foundation.
 - Linux is the registered trademark of Linus Torvalds in the U.S. and elsewhere.
 - Python is a registered trademark of the PSF.
+
+## Runtime selection
+
+MLIA installs the selected NX toolchain in a separate environment on first use.
+Use `mlia backend list --runtimes` to inspect available versions and
+`mlia check model.vgf -t neural-technology --show-plan` to preview a run.
+Pass `--execution-profile` to select another installed toolchain configuration.
+
+ETRecord/ETDump profiling uses the `arm/nx/profiling` profile. Install
+`mlia-neural-technology[executorch]` for that input format; ExecuTorch itself is
+installed only in the selected runtime environment.

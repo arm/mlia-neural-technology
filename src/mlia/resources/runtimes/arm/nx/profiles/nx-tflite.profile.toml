@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright 2026, Arm Limited and/or its affiliates.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version = 1
+id = "arm/nx-tflite"
+backend = "nx-performance-estimator"
+inputs = ["tflite"]
+default = true
+
+[stages.convert]
+operation = "litert/tflite-to-tosa"
+runtime = "arm/litert/public@{version}"
+provider_package = "mlia-converters-litert"
+
+[stages.execute]
+operation = "nx/execute"
+runtime = "arm/nx/public@{version}"
+provider_package = "mlia-neural-technology"

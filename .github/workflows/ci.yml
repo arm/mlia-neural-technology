@@ -89,7 +89,7 @@ jobs:
       - run: uv sync --group test
       - run: |
           set -o pipefail
-          uv run pytest --no-success-flaky-report -m "not slow" tests/ | tee coverage.txt
+          uv run --no-sync pytest --no-success-flaky-report -m "not slow" tests/ | tee coverage.txt
       - name: Publish coverage summary
         run: |
           {
@@ -136,14 +136,55 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-dev
-      - name: Install converter and profiling dependencies together
-        # Keep the project's explicit CPU Torch index for this CPU-only test.
+      - name: Install frontend plugins
         run: uv sync --extra executorch --group test
       - name: Check installed dependency compatibility
         run: uv pip check --python "$UV_PROJECT_ENVIRONMENT/bin/python"
       - name: Test real PyTorch export and ETDump analysis
-        # This test needs only pytest's built-in fixtures. Keep the native
-        # PyTorch/ExecuTorch runtime isolated from TensorFlow's conftest imports.
+        # Generate captures in the runtime; analyze them in the clean frontend.
         run: >-
           uv run --no-sync pytest -o addopts="" --noconftest
-          tests/test_executorch_converter_integration.py
+          tests/e2e/test_executorch_converter_integration.py
+
+  runtime_first_use:
+    name: First-use runtime execution
+    needs: build
+    runs-on: ["${{ vars.UBUNTU_RUNNER }}", "X64"]
+    steps:
+      - name: Import secrets from Vault
+        if: >-
+          ${{ github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository }}
+        uses: hashicorp/vault-action@v4
+        with:
+          url: ${{ secrets.VAULT_URL }}
+          method: approle
+          roleId: ${{ secrets.VAULT_ROLE_ID }}
+          secretId: ${{ secrets.VAULT_SECRET_ID }}
+          namespace: iac-expkits/prod
+          secrets: *vault-common-ci-secrets
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: dist
+      - name: Install the frontend wheel and run a real model
+        shell: bash
+        run: |
+          set -euo pipefail
+          frontend="$RUNNER_TEMP/mlia-frontend-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          export MLIA_RUNTIME_HOME="$RUNNER_TEMP/mlia-runtimes-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          uv venv --python 3.12 "$frontend"
+          uv pip install --python "$frontend/bin/python" dist/*.whl
+          "$frontend/bin/python" tests/e2e/check_runtime_isolation.py \
+            --model tests/test_resources/nx/test_model_int8.vgf \
+            --output runtime-smoke
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runtime-smoke
+          path: runtime-smoke
+          if-no-files-found: ignore

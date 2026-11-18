@@ -341,7 +341,11 @@ def test_vgf_companion_uses_segment_ordinals_and_preserves_producer_ids(
     reader = Mock(spec=PTEReader)
     reader.delegates.return_value = [delegate]
     reader.metadata.return_value = {}
-    monkeypatch.setattr(executorch_artifacts, "PTEReader", lambda _path: reader)
+    monkeypatch.setattr(
+        executorch_artifacts,
+        "read_pte_artifact",
+        lambda _path: (reader.delegates(), reader.metadata()),
+    )
     monkeypatch.setattr(
         executorch_artifacts,
         "vgf_segment_operators",

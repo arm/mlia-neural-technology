@@ -4,9 +4,7 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,11 +16,16 @@ from mlia.backend.nx_performance_estimator.config import (
 )
 from mlia.backend.nx_performance_estimator.performance import (
     NXModelPerformanceStats,
-    NXPerformanceEstimatorOutputFiles,
     NXPerformanceEstimatorPerformanceEstimator,
     NXPerformanceEstimatorPerformanceMetrics,
     NXSegmentPerformanceEntities,
     _performance_group_entity_id,
+)
+from mlia.backend.nx_performance_estimator.results import NXCollectedData
+from mlia.backend.nx_performance_estimator.vgf import GCPEVGFSegment, GCPEVGFSegments
+from mlia.backend.nx_performance_estimator.debug_info import SpirvDebugNameMap
+from mlia.backend.nx_performance_estimator.results import (
+    NXPerformanceEstimatorOutputFiles,
 )
 from mlia.backend.nx_performance_estimator.statistics import (
     NXOperatorPerformanceStats,
@@ -31,6 +34,28 @@ from mlia.core.output_postprocessing import postprocess_standardized_output
 from mlia.core.output_validation import validate_standardized_output
 from mlia.core.settings import ApplicationSettings, FilteringSettings
 from mlia.target.neural_technology.config import NeuralTechnologyConfiguration
+
+
+def _collection(model: Path, segments: list[GCPEVGFSegment]) -> NXCollectedData:
+    """Raw runtime outputs used by the performance analyzer."""
+    return NXCollectedData(
+        model=model,
+        vgf=model,
+        segments=GCPEVGFSegments(segments),
+        tosa_ops=None,
+        outputs={
+            segment.path: NXPerformanceEstimatorOutputFiles(
+                performance_database=model.parent / "performance.dat",
+                debug_database=model.parent / "debug.dat",
+                model_performance=model.parent / "model.json",
+            )
+            for segment in segments
+        },
+        instructions={
+            segment.path: segment.path.with_suffix(".instructions")
+            for segment in segments
+        },
+    )
 
 
 @pytest.mark.parametrize("positional_class", ["segment", "metrics"])
@@ -124,33 +149,6 @@ def test_main_positional_constructors_preserve_standardized_output(
     assert entities[source_id]["name"] == "Conv2d"
 
 
-def test_nx_performance_estimator_output_files(tmp_path: Path) -> None:
-    """Test for class NXPerformanceEstimatorConfig."""
-    output_files = NXPerformanceEstimatorOutputFiles.from_output_dir(
-        tmp_path, "model_xyz"
-    )
-    with pytest.raises(FileNotFoundError):
-        output_files.check_exists()
-    for file in vars(output_files).values():
-        assert isinstance(file, Path)
-        file.touch()
-    output_files.check_exists()
-
-
-def test_nx_performance_estimator_output_files_ignores_timing_database(
-    tmp_path: Path,
-) -> None:
-    """Extra r56.1 timing database output should not affect required files."""
-    output_files = NXPerformanceEstimatorOutputFiles.from_output_dir(
-        tmp_path, "model_xyz"
-    )
-    for file in vars(output_files).values():
-        file.touch()
-    (tmp_path / "model_xyz_timing_database.dat").touch()
-
-    output_files.check_exists()
-
-
 @pytest.mark.parametrize("model_file", ("model.tflite", "model.vgf", "model.pte"))
 def test_nx_performance_estimator_performance_estimator(
     tmp_path: Path, model_file: str, monkeypatch: pytest.MonkeyPatch
@@ -159,57 +157,23 @@ def test_nx_performance_estimator_performance_estimator(
     neural_technology_cfg = NeuralTechnologyConfiguration.load_profile(
         "neural-technology"
     )
-    pco_mock = MagicMock()
     advice_record = NXAdviceRecord("advice/0", "performance", "info", "Backend advice")
     advice_mock = MagicMock(
-        side_effect=lambda _path, advice: advice.append(advice_record)
+        side_effect=lambda _path, advice, **_kwargs: advice.append(advice_record)
     )
     monkeypatch.setattr(
         "mlia.backend.nx_performance_estimator.performance.add_vgf_performance_advice",
         advice_mock,
     )
-    mock_repo = MagicMock()
-    mock_repo.get_backend_settings = MagicMock(return_value=(tmp_path / "backend", {}))
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.performance.get_backend_repository",
-        MagicMock(return_value=mock_repo),
+    expected_vgf = tmp_path / (model_file if model_file == "model.vgf" else "vgf_file")
+    segment = GCPEVGFSegment(
+        0,
+        "graph",
+        expected_vgf,
+        SpirvDebugNameMap(debug_name_to_spirv_ids={"known-debug-label": ["1"]}),
+        ["source_operator/segment_0/spirv-structural"],
     )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.runner.get_backend_repository",
-        MagicMock(return_value=mock_repo),
-    )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.performance.MLSDKModelConverter",
-        MagicMock(return_value=MagicMock(return_value=tmp_path / "vgf_file")),
-    )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.runner."
-        "process_performance_estimator_output_with_notice",
-        pco_mock,
-    )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.runner.validate_gcpe_compatible_vgf",
-        lambda _: None,
-    )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.performance."
-        "prepare_gcpe_compatible_vgfs",
-        MagicMock(
-            side_effect=lambda path, _output_dir: [
-                SimpleNamespace(
-                    segment_index=0,
-                    path=path,
-                    structural_source_operator_ids=[
-                        "source_operator/segment_0/spirv-structural"
-                    ],
-                    structural_source_operator_names={},
-                    debug_names=SimpleNamespace(
-                        debug_name_to_spirv_ids={"known-debug-label": ["1"]}
-                    ),
-                )
-            ]
-        ),
-    )
+    collection = _collection(tmp_path / model_file, [segment])
     monkeypatch.setattr(
         "mlia.backend.nx_performance_estimator.performance.NXPerformanceDatabaseParser",
         MagicMock(
@@ -231,11 +195,6 @@ def test_nx_performance_estimator_performance_estimator(
         ),
     )
     monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.performance."
-        "NXPerformanceEstimatorOutputFiles.check_exists",
-        MagicMock(return_value=True),
-    )
-    monkeypatch.setattr(
         "mlia.backend.nx_performance_estimator.statistics."
         "NXModelPerformanceStats.read_from_json",
         MagicMock(),
@@ -246,11 +205,16 @@ def test_nx_performance_estimator_performance_estimator(
     }
 
     estimator = NXPerformanceEstimatorPerformanceEstimator(
-        tmp_path, neural_technology_cfg.backend_config, operator_types_mapping
+        tmp_path,
+        neural_technology_cfg.backend_config,
+        operator_types_mapping,
+        collection=collection,
     )
     metrics = estimator.estimate(tmp_path / model_file)
     expected_vgf = tmp_path / (model_file if model_file == "model.vgf" else "vgf_file")
-    advice_mock.assert_called_once_with(expected_vgf, metrics.advice)
+    advice_mock.assert_called_once_with(
+        expected_vgf, metrics.advice, instructions=collection.instructions[expected_vgf]
+    )
     assert metrics.advice == [advice_record]
     assert isinstance(metrics.backend_config, NXPerformanceEstimatorConfig)
     json_dump_path = Path(tmp_path / "nx_performance_statistics.json")
@@ -323,15 +287,6 @@ def test_nx_performance_estimator_prefixes_subgraph_ids_with_segment_and_kind(
             )
 
     monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.performance."
-        "NXPerformanceEstimatorPerformanceEstimator._run_nx_performance_estimator",
-        lambda _self, _path, _output_name: SimpleNamespace(
-            performance_database=tmp_path / "performance.dat",
-            debug_database=tmp_path / "debug.dat",
-            model_performance=tmp_path / "model.json",
-        ),
-    )
-    monkeypatch.setattr(
         "mlia.backend.nx_performance_estimator.performance.NXPerformanceDatabaseParser",
         MagicMock(
             return_value=MagicMock(
@@ -355,6 +310,19 @@ def test_nx_performance_estimator_prefixes_subgraph_ids_with_segment_and_kind(
         MagicMock(return_value=model_performance),
     )
 
+    model = tmp_path / "segment.vgf"
+    collection = _collection(
+        model,
+        [
+            GCPEVGFSegment(
+                0,
+                "graph_segment_0",
+                model,
+                SpirvDebugNameMap(),
+                ["source_operator/segment_0/spirv-structural"],
+            )
+        ],
+    )
     estimator = NXPerformanceEstimatorPerformanceEstimator(
         tmp_path,
         {
@@ -364,24 +332,14 @@ def test_nx_performance_estimator_prefixes_subgraph_ids_with_segment_and_kind(
             }
         },
         {},
+        collection=collection,
     )
-    metrics = estimator._estimate_gcpe_segments(
-        [
-            SimpleNamespace(
-                segment_index=0,
-                segment_name="graph_segment_0",
-                path=tmp_path / "segment.vgf",
-                structural_source_operator_ids=[
-                    "source_operator/segment_0/spirv-structural"
-                ],
-                structural_source_operator_names={},
-            )
-        ],
-        "section_0",
-    )
+    metrics = estimator.estimate(model)
 
     assert set(metrics.chain_performance_metrics) == {"chain/segment_0/5300"}
-    advice_mock.assert_called_once_with(tmp_path / "segment.vgf", [])
+    advice_mock.assert_called_once_with(
+        tmp_path / "segment.vgf", [], instructions=collection.instructions[model]
+    )
     assert metrics.advice == []
     assert set(metrics.cascade_performance_metrics) == {"cascade/segment_0/9114"}
     assert metrics.segment_entities == [
@@ -395,82 +353,6 @@ def test_nx_performance_estimator_prefixes_subgraph_ids_with_segment_and_kind(
             ],
         )
     ]
-
-
-def test_nx_performance_estimator_uses_platform_executable_name(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """NX performance estimator command should use the platform executable name."""
-    system_config = tmp_path / "system.ini"
-    compiler_config = tmp_path / "compiler.ini"
-    system_config.write_bytes(b"size=32kb\r\n")
-    compiler_config.write_bytes(b"enableDirectStriping=true\r\n")
-    commands = []
-    mock_repo = MagicMock()
-    mock_repo.get_backend_settings = MagicMock(return_value=(tmp_path / "backend", {}))
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.runner.get_backend_repository",
-        MagicMock(return_value=mock_repo),
-    )
-    estimator = NXPerformanceEstimatorPerformanceEstimator(
-        tmp_path,
-        {
-            "nx-performance-estimator": {
-                "system_config": system_config,
-                "compiler_config": compiler_config,
-            }
-        },
-        {},
-    )
-
-    expected_output = NXPerformanceEstimatorOutputFiles.from_output_dir(
-        tmp_path / "nx-performance-estimator", "model"
-    )
-
-    def record_command(_logger, _output_dir, command, _consumers):
-        commands.append(command)
-        for file in vars(expected_output).values():
-            file.touch()
-
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.runner."
-        "process_performance_estimator_output_with_notice",
-        record_command,
-    )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.runner.validate_gcpe_compatible_vgf",
-        lambda _: None,
-    )
-
-    estimator._run_nx_performance_estimator(tmp_path / "model.vgf", "model")
-
-    executable = Path(commands[0].cmd[0])
-    expected_name = (
-        "graph-compiler-performance-estimator.exe"
-        if sys.platform == "win32"
-        else "graph-compiler-performance-estimator"
-    )
-    assert executable == tmp_path / "backend" / expected_name
-
-    if sys.platform == "win32":
-        output_dir = tmp_path / "nx-performance-estimator"
-        assert commands[0].cmd[-4:] == [
-            "-s",
-            str(output_dir / "system.ini"),
-            "-c",
-            str(output_dir / "compiler.ini"),
-        ]
-        assert (output_dir / "system.ini").read_bytes() == b"size=32kb\n"
-        assert (
-            output_dir / "compiler.ini"
-        ).read_bytes() == b"enableDirectStriping=true\n"
-    else:
-        assert commands[0].cmd[-4:] == [
-            "-s",
-            str(system_config),
-            "-c",
-            str(compiler_config),
-        ]
 
 
 def test_nx_performance_estimator_keeps_enable_quantization_out_of_config(
@@ -487,105 +369,11 @@ def test_nx_performance_estimator_keeps_enable_quantization_out_of_config(
             }
         },
         {},
+        collection=_collection(tmp_path / "model.vgf", []),
     )
 
-    assert estimator.enable_quantization is False
     assert estimator.backend_config.system_config.name == "system.ini"
     assert estimator.backend_config.compiler_config.name == "compiler.ini"
-
-
-def test_nx_performance_estimator_prefers_public_model_converter_executable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Installed public model-converter should take precedence over backend repo."""
-    public_converter_path = tmp_path / "public-bin"
-    converter_instance = MagicMock(return_value=tmp_path / "model.vgf")
-    converter_class = MagicMock(return_value=converter_instance)
-    backend_repo_mock = MagicMock()
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.performance."
-        "get_ml_sdk_model_converter_path",
-        MagicMock(return_value=public_converter_path),
-    )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.performance.get_backend_repository",
-        MagicMock(return_value=backend_repo_mock),
-    )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.performance.MLSDKModelConverter",
-        converter_class,
-    )
-
-    estimator = NXPerformanceEstimatorPerformanceEstimator(
-        tmp_path,
-        {
-            "nx-performance-estimator": {
-                "system_config": "default",
-                "compiler_config": "default",
-            }
-        },
-        {},
-    )
-
-    assert estimator._run_ml_sdk_model_converter(tmp_path / "model.tflite") == (
-        tmp_path / "model.vgf"
-    )
-    backend_repo_mock.get_backend_settings.assert_not_called()
-    converter_class.assert_called_once_with(
-        public_converter_path, enable_quantization=None
-    )
-    converter_instance.assert_called_once_with(
-        tmp_path / "model.tflite", tmp_path / "ml-sdk-model-converter"
-    )
-
-
-def test_nx_performance_estimator_falls_back_to_backend_model_converter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Backend repo model-converter should be used when no public executable exists."""
-    backend_converter_path = tmp_path / "backend-bin"
-    converter_instance = MagicMock(return_value=tmp_path / "model.vgf")
-    converter_class = MagicMock(return_value=converter_instance)
-    backend_repo_mock = MagicMock()
-    backend_repo_mock.get_backend_settings.return_value = (backend_converter_path, {})
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.performance."
-        "get_ml_sdk_model_converter_path",
-        MagicMock(return_value=None),
-    )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.performance.get_backend_repository",
-        MagicMock(return_value=backend_repo_mock),
-    )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.performance.MLSDKModelConverter",
-        converter_class,
-    )
-
-    estimator = NXPerformanceEstimatorPerformanceEstimator(
-        tmp_path,
-        {
-            "nx-performance-estimator": {
-                "system_config": "default",
-                "compiler_config": "default",
-                "enable_quantization": False,
-            }
-        },
-        {},
-    )
-
-    assert estimator._run_ml_sdk_model_converter(tmp_path / "model.tflite") == (
-        tmp_path / "model.vgf"
-    )
-    backend_repo_mock.get_backend_settings.assert_called_once_with(
-        "ml-sdk-model-converter"
-    )
-    converter_class.assert_called_once_with(
-        backend_converter_path, enable_quantization=False
-    )
-    converter_instance.assert_called_once_with(
-        tmp_path / "model.tflite", tmp_path / "ml-sdk-model-converter"
-    )
 
 
 def test_nx_performance_metrics_to_standardized_output(

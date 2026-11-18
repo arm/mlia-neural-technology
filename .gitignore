@@ -21,3 +21,8 @@ src/mlia/_vendor/artifacts/**/*.tar.gz
 src/mlia/_vendor/artifacts/**/model-converter
 src/mlia/_vendor/artifacts/**/graph-compiler-performance-estimator
 .mkdocs/site
+
+# Runtime archives are generated; recipes and dependency locks are tracked.
+src/mlia/resources/runtimes/**/*.tar.gz
+
+/runtime/inputs/

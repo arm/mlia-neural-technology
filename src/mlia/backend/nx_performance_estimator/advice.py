@@ -12,7 +12,10 @@ from pathlib import Path
 from typing import TypeAlias
 
 import mlia.core.output_schema as schema
-from mlia.backend.nx_performance_estimator.vgf import for_each_vgf_op
+from mlia.backend.nx_performance_estimator.vgf import (
+    for_each_collected_instruction,
+    for_each_vgf_op,
+)
 
 _OP_EXT_INST_IMPORT = 11
 _OP_EXT_INST = 12
@@ -394,14 +397,19 @@ def _depthwise_conv2d_callback(
 def add_vgf_performance_advice(
     vgf_path: Path,
     advice: list[NXAdviceRecord],
+    *,
+    instructions: Path | None = None,
 ) -> None:
-    """Append advice from VGF."""
+    """Apply frontend advice rules to local or collected model instructions."""
     segment_state: dict[int, _SpirvSegmentState] = {}
     callback = partial(
         _spirv_op_callback,
         out_advice=advice,
         segment_state=segment_state,
     )
-    for_each_vgf_op(vgf_path, callback)
-    for segment_idx, segment_data in segment_state.items():
-        _add_skip_connection_advice(segment_idx, segment_data, advice)
+    if instructions is None:
+        for_each_vgf_op(vgf_path, callback)
+    else:
+        for_each_collected_instruction(instructions, callback)
+    for segment_idx, state in segment_state.items():
+        _add_skip_connection_advice(segment_idx, state, advice)

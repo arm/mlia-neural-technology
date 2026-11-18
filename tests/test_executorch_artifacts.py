@@ -27,7 +27,11 @@ def companion_reader(monkeypatch):
         "sha256": hashlib.sha256(b"pte").hexdigest(),
         "delegates": [delegate.metadata() for delegate in delegates],
     }
-    monkeypatch.setattr(artifacts, "PTEReader", Mock(return_value=reader))
+    monkeypatch.setattr(
+        artifacts,
+        "read_pte_artifact",
+        lambda _path: (reader.delegates(), reader.metadata()),
+    )
 
 
 @pytest.mark.parametrize("operator_ids", [{42, 43}, {99}], ids=["matching", "missing"])

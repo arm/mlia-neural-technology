@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright 2026, Arm Limited and/or its affiliates.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version = 1
+id = "arm/nx/profiling"
+backend = "neural-technology-profiling-data"
+default = true
+inputs = ["etrecord", "bin"]
+
+[stages.artifacts]
+operation = "pytorch/read-artifacts"
+runtime = "arm/pytorch/public@{version}"
+provider_package = "mlia-converters-pytorch"

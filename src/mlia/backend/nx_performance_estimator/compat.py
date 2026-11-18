@@ -4,39 +4,14 @@
 
 from __future__ import annotations
 
-import ctypes
-import json
 import logging
-import os
-import sys
 from dataclasses import dataclass, replace
 from functools import singledispatchmethod
 from pathlib import Path
-from typing import Any
-
-import mlia.core.output_schema as schema
-from mlia.backend.repo import get_backend_repository
-from mlia.utils.filesystem import sha256
-
-# from tosa-tools
-from tosa import (
-    TosaGraph,
-)
-from tosa_serializer import TOSA_VERSION_MAJOR, TOSA_VERSION_MINOR, TosaSerializer
+from typing import TYPE_CHECKING, Any
 
 import mlia
-from mlia.backend.ml_sdk_model_converter.conversion import (
-    MLSDKModelConverter,
-)
-from mlia.backend.ml_sdk_model_converter.install import get_ml_sdk_model_converter_path
-from mlia.backend.ml_sdk_model_converter.tosa_reader import (
-    _RE_MLIR_OP_LINE,
-    TosaOp,
-    TosaOpType,
-    read_tosa_flatbuffer_ops,
-    read_tosa_mlir_ops,
-    tosa_flatbuffers_available,
-)
+import mlia.core.output_schema as schema
 from mlia.backend.nx_performance_estimator.advice import (
     NXAdviceRecord,
     add_vgf_performance_advice,
@@ -51,15 +26,16 @@ from mlia.backend.nx_performance_estimator.provenance import (
     NXProvenanceEntityBuilder,
     source_provenance_from_api_label,
 )
-from mlia.backend.nx_performance_estimator.runner import (
+from mlia.backend.nx_performance_estimator.config import (
     get_nx_resource_dir,
-    run_nx_performance_estimator,
 )
 from mlia.backend.nx_performance_estimator.vgf import (
     GCPEVGFSegment,
-    prepare_gcpe_compatible_vgfs,
 )
-from mlia.nx_utils.boundaries.filesystem import write_persistent_state_bytes_with_notice
+from mlia.utils.filesystem import sha256
+
+if TYPE_CHECKING:
+    from mlia.backend.nx_performance_estimator.results import NXCollectedData
 
 logger = logging.getLogger(__name__)
 
@@ -89,16 +65,6 @@ class VGFModel:
     """VGF model."""
 
     path: Path
-
-
-def _assign_synthetic_labels(tosa_ops: dict[int, TosaOp]) -> None:
-    """Give every parsed operation a unique label, preserving its original prefix."""
-    counts: dict[str, int] = {}
-    for op in tosa_ops.values():
-        prefix = op.loc or "unknown"
-        index = counts.get(prefix, 0)
-        op.loc = f"{prefix}_{index}"
-        counts[prefix] = index + 1
 
 
 @dataclass
@@ -553,10 +519,15 @@ class NXCompatibilityChecker:
     """Checker operator compability for Neural Accelerator targets."""
 
     def __init__(
-        self, output_dir: Path, backend_config: dict[str, Any] | None = None
+        self,
+        output_dir: Path,
+        backend_config: dict[str, Any] | None = None,
+        *,
+        collection: NXCollectedData,
     ) -> None:
         """Initialize the checker."""
         self.output_dir = output_dir
+        self.collection = collection
         backend_options = dict(
             (backend_config or {}).get("nx-performance-estimator", {})
         )
@@ -578,41 +549,17 @@ class NXCompatibilityChecker:
         """Check compatibility, default implementation."""
         raise NotImplementedError(f"Compatibility not supported for {type(arg)}")
 
-    def _get_tosa_unique_location(self, tosa_loc: str, op_id: int) -> str:
-        if not tosa_loc or tosa_loc == "unknown":
-            return f"unknown_{op_id:05d}"
-        return f"{tosa_loc}_{op_id}"
-
-    def _get_tosa_type(
-        self, tosa_op: str, tosa_loc: str, tensor_types: dict
-    ) -> TosaOpType | None:
-        if tosa_op == "tosa.const_shape":
-            return TosaOpType.TOSA_SPECIFIC
-        tensor_type = tensor_types.get(tosa_loc)
-        if tensor_type:
-            if tensor_type.startswith("FLOAT"):
-                return TosaOpType.FLOAT
-            if tensor_type.startswith("INT"):
-                return TosaOpType.INT
-        return None
-
-    def tosa_flatbuffer_input_supported(self) -> bool:
-        """Are TOSA and TOSA-MLIR files supported."""
-        return tosa_flatbuffers_available()
-
     @check_compatibility.register
     def _(self, vgf_model: VGFModel) -> NXModelCompatibilityInfo:
         """Check compatibility of every graph segment in a VGF model."""
         comp_info = NXModelCompatibilityInfo()
-        segments = prepare_gcpe_compatible_vgfs(
-            vgf_model.path, self.output_dir / "gcpe-vgf-segments"
-        )
+        segments = self.collection.segments
         for segment in segments:
             self._add_segment_advice(comp_info, segment)
             comp_info.add_structural_source_operators(
                 segment.structural_source_operator_ids
             )
-            debug_db = self._run_estimator_debug_database(segment)
+            debug_db = self._read_estimator_debug_database(segment)
             self._add_compatibility_from_debug_database(comp_info, debug_db, segment)
         return comp_info
 
@@ -624,7 +571,11 @@ class NXCompatibilityChecker:
     ) -> None:
         """Gather advice from a single-segment VGF and resolve its report IDs."""
         advice: list[NXAdviceRecord] = []
-        add_vgf_performance_advice(segment.path, advice)
+        add_vgf_performance_advice(
+            segment.path,
+            advice,
+            instructions=self.collection.instructions[segment.path],
+        )
         tosa_entity_ids: dict[str, str] = {}
         if location_to_ops is not None:
             for spirv_id, label in segment.debug_names.spirv_id_to_debug_name.items():
@@ -663,18 +614,13 @@ class NXCompatibilityChecker:
                 )
             )
 
-    def _run_estimator_debug_database(
+    def _read_estimator_debug_database(
         self,
         segment: GCPEVGFSegment,
         known_api_labels: list[str] | None = None,
     ) -> dict[str, dict[str, list[str]]]:
-        """Run graph compiler flow and return parsed debug database output."""
-        output_files = run_nx_performance_estimator(
-            self.output_dir,
-            self._backend_config,
-            segment.path,
-            segment.path.stem,
-        )
+        """Read the debug database collected by the runtime."""
+        output_files = self.collection.outputs[segment.path]
         return NXDebugDatabaseParser(
             output_files.debug_database,
             known_api_labels=(
@@ -764,115 +710,14 @@ class NXCompatibilityChecker:
                     code_stacks=provenance.code_stacks,
                 )
 
-    def _prepare_tosa_model(self, tosa_path: Path) -> Path:
-        """Assign unique labels and write a matching converter input.
-
-        Empty labels become unknown_<n>; existing labels become <label>_<n>.
-        The processed model is the source of labels used for compiler attribution.
-        """
-        if tosa_path.suffix == ".tosamlir":
-            tosa_ops = read_tosa_mlir_ops(tosa_path)
-        else:
-            version = TosaGraph.TosaGraph.GetRootAs(tosa_path.read_bytes()).Version()
-            major, minor = version._Major(), version._Minor()
-            if major != TOSA_VERSION_MAJOR or minor > TOSA_VERSION_MINOR:
-                raise ValueError(
-                    f"Unsupported TOSA version {major}.{minor} in {tosa_path}: "
-                    f"tosa-tools requires major {TOSA_VERSION_MAJOR} and "
-                    f"minor <= {TOSA_VERSION_MINOR}."
-                )
-            tosa_ops = read_tosa_flatbuffer_ops(tosa_path)
-        # Unique labels let us recover a compiler record for each TOSA operation,
-        # even when operations originally shared a label.
-        _assign_synthetic_labels(tosa_ops)
-        annotated_path = (
-            self.output_dir / f"{tosa_path.stem}_processed{tosa_path.suffix}"
-        )
-        if tosa_path.suffix == ".tosamlir":
-            lines = []
-            for line in tosa_path.read_text(encoding="utf-8").splitlines(keepends=True):
-                if match := _RE_MLIR_OP_LINE.search(line):
-                    label = json.dumps(tosa_ops[int(match[1])].loc, ensure_ascii=False)
-                    if match[4] is not None:
-                        start, end = match.span(4)
-                        line = line[:start] + label + line[end:]
-                    else:
-                        newline = "\n" if line.endswith("\n") else ""
-                        line = f"{line.rstrip()} loc({label}){newline}"
-                lines.append(line)
-            write_persistent_state_bytes_with_notice(
-                logger,
-                "writing processed TOSA MLIR model",
-                annotated_path,
-                "".join(lines).encode("utf-8"),
-            )
-            return annotated_path
-
-        serializer = TosaSerializer(
-            targetMajor=version._Major(),
-            targetMinor=version._Minor(),
-            targetPatch=version._Patch(),
-            targetDraft=version._Draft(),
-        )
-
-        # tosa-tools may print warning messages
-        # to stdout, which pollutes mlia
-        # standarized output. Redirect stdout to stderr
-        fflush = ctypes.CDLL(None).fflush
-        fflush.argtypes = [ctypes.c_void_p]
-        fflush.restype = ctypes.c_int
-        # flush any outstanding stdout
-        sys.stdout.flush()
-        fflush(None)
-        stdout_fd = os.dup(1)
-        try:
-            os.dup2(2, 1)  # redirect stdout to stderr
-            loaded = serializer.loadTosaFlatbuffer(str(tosa_path))
-        finally:
-            # Flush before restoring fd 1, including when loading raises.
-            fflush(None)
-            os.dup2(stdout_fd, 1)
-            os.close(stdout_fd)
-        if not loaded:
-            raise RuntimeError(f"Failed to load TOSA model {tosa_path}")
-
-        op_id = 0
-        for region in serializer.regions:
-            for block in region.basicBlocks:
-                for operation in block.operators:
-                    operation.location.text = tosa_ops[op_id].loc
-                    op_id += 1
-
-        write_persistent_state_bytes_with_notice(
-            logger,
-            "writing processed TOSA model",
-            annotated_path,
-            serializer.serialize(),
-        )
-        return annotated_path
-
     @check_compatibility.register
     def _(self, tosa_model: TOSAModel) -> NXModelCompatibilityInfo:
         """Check compatibility of a TOSA model."""
-        tosa_path = self._prepare_tosa_model(tosa_model.path)
-        is_mlir = tosa_path.suffix == ".tosamlir"
-
-        tosa_ops = (
-            read_tosa_mlir_ops(tosa_path)
-            if is_mlir
-            else read_tosa_flatbuffer_ops(tosa_path)
-        )  # {unique_id : tosa_op}
-
-        vmc_path = get_ml_sdk_model_converter_path()
-        if vmc_path is None:
-            backend_repo = get_backend_repository()
-            vmc_path, _ = backend_repo.get_backend_settings("ml-sdk-model-converter")
-        model_converter = MLSDKModelConverter(vmc_path)
-        vgf_file = model_converter(tosa_path, self.output_dir)
+        tosa_ops = self.collection.tosa_ops
+        if tosa_ops is None:
+            raise ValueError("Collected NX data is missing TOSA operators")
+        segments = self.collection.segments
         compat_info = NXModelCompatibilityInfo(model_converter_used=True)
-        segments = prepare_gcpe_compatible_vgfs(
-            vgf_file, self.output_dir / "gcpe-vgf-segments"
-        )
 
         source_names = {
             schema.tosa_source_operator_id(op_id): op.name
@@ -902,7 +747,7 @@ class NXCompatibilityChecker:
 
         for segment in segments:
             self._add_segment_advice(compat_info, segment, location_to_ops)
-            debug_db = self._run_estimator_debug_database(
+            debug_db = self._read_estimator_debug_database(
                 segment, list(location_to_ops)
             )
             for placement, label_table, type_table in (

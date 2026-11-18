@@ -1,0 +1,45 @@
+# SPDX-FileCopyrightText: Copyright 2026, Arm Limited and/or its affiliates.
+# SPDX-License-Identifier: Apache-2.0
+
+[build-system]
+requires = ["hatchling", "uv-dynamic-versioning", "mlia>=0.13.2.dev59,<0.14"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mlia-runtime-nx"
+dynamic = ["version"]
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "ai-ml-sdk-model-converter==0.10.0",
+    "tosa-tools==2026.2.1",
+    "rich==13.7.1"
+]
+
+[tool.hatch.version]
+source = "uv-dynamic-versioning"
+
+[tool.hatch.build.targets.wheel]
+bypass-selection = true
+
+[tool.hatch.build.targets.wheel.force-include]
+"../../LICENSES/Apache-2.0.txt" = "mlia_runtime_assets/resources/licenses/Apache-2.0.txt"
+
+[tool.hatch.build.hooks.custom]
+path = "../package_hook.py"
+modules = ["mlia.backend.nx_performance_estimator.worker"]
+
+[tool.uv-dynamic-versioning]
+vcs = "git"
+style = "pep440"
+dirty = true
+bump = true
+
+[tool.mlia.runtime]
+id = "arm/nx/public"
+python = "3.12"
+architectures = ["x86_64"]
+license = "mlia_runtime_assets/resources/licenses/GCPE-LICENSE.txt"
+
+[tool.mlia.runtime.operations."nx/execute"]
+entrypoint = "mlia.backend.nx_performance_estimator.worker:run"
+result_schema = "nx/2"

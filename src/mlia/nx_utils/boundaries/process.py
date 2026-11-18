@@ -8,7 +8,6 @@ import logging
 from pathlib import Path
 
 from mlia.transformers.registry import TransformRequest, transform_model
-from mlia.utils.proc import Command, OutputConsumer, process_command_output
 
 try:
     from mlia.utils.logging import log_boundary_action
@@ -32,33 +31,3 @@ def transform_model_with_notice(
         request.output_dir,
     )
     return transform_model(request)
-
-
-def process_model_converter_output_with_notice(
-    logger: logging.Logger,
-    output_dir: Path,
-    command: Command,
-    consumers: list[OutputConsumer],
-) -> None:
-    """Announce and execute the ML SDK Model Converter backend."""
-    log_boundary_action(
-        logger,
-        "Running ML SDK Model Converter; derived output will be written under '%s'.",
-        output_dir,
-    )
-    process_command_output(command, consumers)
-
-
-def process_performance_estimator_output_with_notice(
-    logger: logging.Logger,
-    output_dir: Path,
-    command: Command,
-    consumers: list[OutputConsumer],
-) -> None:
-    """Announce and execute the NX Performance Estimator."""
-    log_boundary_action(
-        logger,
-        "Running NX Performance Estimator; derived output will be written under '%s'.",
-        output_dir,
-    )
-    process_command_output(command, consumers)

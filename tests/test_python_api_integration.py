@@ -52,8 +52,16 @@ def _register_neural_technology_api_plugins(
     monkeypatch.setattr(backend_registry, "items", dict(backend_registry.items))
     monkeypatch.setattr(target_registry, "items", dict(target_registry.items))
     monkeypatch.setattr(transformer_registry, "items", dict(transformer_registry.items))
-    monkeypatch.setattr(backend_registry_module, "_plugins_loaded", True)
-    monkeypatch.setattr(target_registry_module, "_plugins_loaded", True)
+    # These API tests exercise routing and output processing; provisioning and
+    # collection are covered separately at their runtime boundaries.
+    monkeypatch.setattr("mlia.runtime.session.select_profile", lambda *a, **kw: None)
+
+    def collect(collection, output_dir):
+        return types.SimpleNamespace(model=collection.model)
+
+    monkeypatch.setattr(
+        "mlia.target.neural_technology.execution.NXRuntimeCollection.collect", collect
+    )
     target_registry_module.profile.cache_clear()
     target_registry_module.create_target_profile.cache_clear()
 
@@ -214,6 +222,7 @@ def test_run_advisor_performance_routes_backend_options(
         output_dir: Path,
         backend_config: dict[str, Any],
         operator_types: dict[str, str],
+        **_kwargs: Any,
     ) -> None:
         captured["output_dir"] = output_dir
         captured["backend_config"] = backend_config
@@ -442,6 +451,7 @@ def test_run_advisor_applies_centralized_collapse_and_projection_once(
         output_dir: Path,
         backend_config: dict[str, Any],
         operator_types: dict[str, str],
+        **_kwargs: Any,
     ) -> None:
         del self, output_dir, backend_config, operator_types
 
@@ -555,9 +565,19 @@ def test_run_advisor_compatibility_accepts_torch_module_input(
             enable_quantization=enable_quantization,
         )
 
+    def collect_module(collection, output_dir):
+        converted = fake_transform_front_end_model(
+            collection.model,
+            output_dir,
+            enable_quantization=collection.backend_config["nx-performance-estimator"][
+                "enable_quantization"
+            ],
+        )
+        return types.SimpleNamespace(model=converted)
+
     monkeypatch.setattr(
-        "mlia.target.neural_technology.data_collection.transform_front_end_model",
-        fake_transform_front_end_model,
+        "mlia.target.neural_technology.execution.NXRuntimeCollection.collect",
+        collect_module,
     )
     monkeypatch.setattr(
         "mlia.backend.nx_performance_estimator.compat."

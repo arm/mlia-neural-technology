@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright 2025-2026, Arm Limited and/or its affiliates.
 # SPDX-License-Identifier: Apache-2.0
-"""A tosa file parsing functionalities."""
+"""Read operator identities, types and source locations from TOSA models."""
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from mlia.backend.errors import BackendUnavailableError
+
 from mlia.nx_utils.debug_metadata import get_debug_node_name
 
 _TOSA_FLATBUFFERS_AVAILABLE = True
@@ -77,7 +79,10 @@ def _normalize_mlir_location(op_loc: str) -> str:
     if op_loc == "unknown":
         return ""
     if op_loc.startswith('"') and op_loc.endswith('"'):
-        return op_loc.removeprefix('"').removesuffix('"')
+        try:
+            return str(json.loads(op_loc))
+        except json.JSONDecodeError:
+            return op_loc.removeprefix('"').removesuffix('"')
     return op_loc
 
 
@@ -95,11 +100,14 @@ def _get_mlir_return_type(return_type: str) -> str:
     raise ValueError(f"Unsupported return type: {return_type}")
 
 
-def read_tosa_mlir_ops(tosa_mlir_file: Path) -> dict[int, TosaOp]:
+def read_tosa_mlir_ops(
+    tosa_mlir_file: Path, *, preserve_metadata: bool = False
+) -> dict[int, TosaOp]:
     """Read TOSA operations from a .tosamlir file.
 
     Args:
         tosa_mlir_file(Path): A path to a .tosamlir file.
+        preserve_metadata: Keep structured debug locations when rewriting the model.
 
     Returns:
         A dictionary that maps op ids to TosaOp objects.
@@ -130,7 +138,7 @@ def read_tosa_mlir_ops(tosa_mlir_file: Path) -> dict[int, TosaOp]:
                 # Set empty locations temporarily
                 if return_type.startswith(("i", "ui")):
                     id_to_ops.update({op_id: TosaOp(op_name, "", TosaOpType.INT)})
-                elif return_type.startswith("f") or return_type.startswith("bf"):
+                elif return_type.startswith(("f", "bf")):
                     id_to_ops.update({op_id: TosaOp(op_name, "", TosaOpType.FLOAT)})
                 elif return_type.startswith("tosa."):  # Tosa-specific type
                     id_to_ops.update(
@@ -142,9 +150,7 @@ def read_tosa_mlir_ops(tosa_mlir_file: Path) -> dict[int, TosaOp]:
                 continue
 
             if match := _RE_MLIR_LOCATION.search(line):
-                op_loc = match[2]
-                op_loc = get_debug_node_name(op_loc) or op_loc
-                op_loc = _normalize_mlir_location(op_loc)
+                op_loc = _normalize_mlir_location(match[2])
                 loc_ref_to_loc.update({match[1]: op_loc})
                 continue
 
@@ -155,8 +161,10 @@ def read_tosa_mlir_ops(tosa_mlir_file: Path) -> dict[int, TosaOp]:
         tosa_op.loc = (
             loc_ref_to_loc.get(loc_ref, "")
             if loc_ref.startswith("#")
-            else _normalize_mlir_location(get_debug_node_name(loc_ref) or loc_ref)
+            else _normalize_mlir_location(loc_ref)
         )
+        if not preserve_metadata:
+            tosa_op.loc = get_debug_node_name(tosa_op.loc) or tosa_op.loc
 
     return id_to_ops
 
@@ -170,7 +178,7 @@ def _get_tosa_flatbuffer_op_type(operation: Any, block: Any) -> TosaOpType | Non
         v: k for k, v in DType.DType.__dict__.items() if isinstance(v, int)
     }
 
-    #  https://gitlab.arm.com/tosa/tosa-tools/-/blob/v2025.11.0/serialization/schema/tosa.fbs?ref_type=tags#L26  # noqa: E501  # Line too long
+    #  https://gitlab.arm.com/tosa/tosa-tools/-/blob/v2025.11.0/serialization/schema/tosa.fbs?ref_type=tags#L26  # Line too long
     int_dtypes = {"INT4", "INT8", "INT16", "INT32", "INT48", "INT64", "MXINT8", "BOOL"}
     float_dtypes = {
         "FP32",
@@ -201,11 +209,14 @@ def _get_tosa_flatbuffer_op_type(operation: Any, block: Any) -> TosaOpType | Non
     return None
 
 
-def read_tosa_flatbuffer_ops(tosa_flatbuffer_file: Path) -> dict[int, TosaOp]:
+def read_tosa_flatbuffer_ops(
+    tosa_flatbuffer_file: Path, *, preserve_metadata: bool = False
+) -> dict[int, TosaOp]:
     """Read TOSA operations from a flatbuffer file.
 
     Args:
-        tosa_mlir_file(Path): A path to a .tosa flatbuffer file.
+        tosa_flatbuffer_file(Path): A path to a .tosa flatbuffer file.
+        preserve_metadata: Keep structured debug locations when rewriting the model.
 
     Returns:
         A dictionary that maps op ids to TosaOp objects.
@@ -240,7 +251,7 @@ def read_tosa_flatbuffer_ops(tosa_flatbuffer_file: Path) -> dict[int, TosaOp]:
                     op_loc = ""
 
                 # Handle ExecuTorch JSON location format
-                if op_loc:
+                if op_loc and not preserve_metadata:
                     op_loc = get_debug_node_name(op_loc) or op_loc
 
                 # e.g. ADD -> tosa.add

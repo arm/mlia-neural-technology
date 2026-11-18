@@ -10,14 +10,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mlia.core.data_collection import ContextAwareDataCollector
-from mlia.core.errors import ConfigurationError
-from mlia.utils.logging import log_action
-
-from mlia.backend.ml_sdk_model_converter.conversion import (
-    get_front_end_output_subdir,
-    transform_front_end_model,
-)
 from mlia.backend.neural_technology_profiling_data.profiling import (
     analyze_profiling_data,
 )
@@ -31,7 +23,8 @@ from mlia.backend.nx_performance_estimator.performance import (
     NXPerformanceEstimatorPerformanceEstimator,
     NXPerformanceEstimatorPerformanceMetrics,
 )
-from mlia.nx_utils.boundaries.filesystem import ensure_user_output_directory
+from mlia.core.data_collection import ContextAwareDataCollector
+from mlia.core.errors import ConfigurationError
 from mlia.nx_utils.filesystem import (
     is_pte_file,
     is_pytorch_file,
@@ -39,6 +32,8 @@ from mlia.nx_utils.filesystem import (
     is_vgf_file,
 )
 from mlia.target.neural_technology.config import NeuralTechnologyConfiguration
+from mlia.target.neural_technology.execution import NXRuntimeCollection
+from mlia.utils.logging import log_action
 
 logger = logging.getLogger(__name__)
 
@@ -70,16 +65,6 @@ def _is_supported_input_model(model: Path) -> bool:
             is_pte_file(model),
         ]
     )
-
-
-def _get_front_end_output_dir(base_output_dir: Path, model: Path) -> Path:
-    output_subdir = get_front_end_output_subdir(model)
-    if output_subdir is None:
-        return base_output_dir
-
-    output_dir = base_output_dir / output_subdir
-    ensure_user_output_directory(output_dir, parents=True)
-    return output_dir
 
 
 def _wrap_compatibility_model(model: Path) -> TOSAModel | VGFModel:
@@ -163,17 +148,23 @@ class NeuralTechnologyPerformance(ContextAwareDataCollector):
     """Collect performance information."""
 
     def __init__(
-        self, model: Path, cfg: NeuralTechnologyConfiguration, backend: str
+        self,
+        model: Path,
+        cfg: NeuralTechnologyConfiguration,
+        backend: str,
+        *,
+        runtime_collection: NXRuntimeCollection,
     ) -> None:
-        """Init operator compatibility data collector."""
+        """Bind the model and configuration to the shared NX execution."""
         self.model = model
         self.cfg = cfg
         self.backend = backend
+        self.runtime_collection = runtime_collection
 
     def collect_data(
         self,
     ) -> NXPerformanceResult | NXPerformanceEstimatorPerformanceMetrics:
-        """Run performance estimator."""
+        """Analyze collected NX outputs and produce target reports."""
         if not _is_supported_input_model(self.model):
             raise ConfigurationError(
                 "Input must be a TOSA, VGF, TFLite, PyTorch or PTE file."
@@ -182,8 +173,12 @@ class NeuralTechnologyPerformance(ContextAwareDataCollector):
 
         estimator: NXPerformanceEstimatorPerformanceEstimator
         if self.backend == "nx-performance-estimator":
+            collected = self.runtime_collection.collect(self.context.output_dir)
             estimator = NXPerformanceEstimatorPerformanceEstimator(
-                self.context.output_dir, self.cfg.backend_config, operator_types_mapping
+                self.context.output_dir,
+                self.cfg.backend_config,
+                operator_types_mapping,
+                collection=collected,
             )
         else:
             raise ValueError(
@@ -234,38 +229,35 @@ class NeuralTechnologyPerformance(ContextAwareDataCollector):
 class NeuralTechnologyCompatibility(ContextAwareDataCollector):
     """Collect compatibility information."""
 
-    def __init__(self, model: Path, cfg: NeuralTechnologyConfiguration) -> None:
-        """Init operator compatibility data collector."""
+    def __init__(
+        self,
+        model: Path,
+        cfg: NeuralTechnologyConfiguration,
+        *,
+        runtime_collection: NXRuntimeCollection,
+    ) -> None:
+        """Bind the model and configuration to the shared NX execution."""
         self.model = model
         self.cfg = cfg
+        self.runtime_collection = runtime_collection
 
     def collect_data(
         self,
     ) -> NXCompatibilityResult | NXModelCompatibilityInfo:
-        """Run performance estimator."""
+        """Analyze collected NX outputs and produce target reports."""
         if not _is_supported_input_model(self.model):
             raise ConfigurationError(
                 "Input must be a TOSA, VGF, TFLite, PyTorch or PTE file."
             )
 
-        model: TOSAModel | VGFModel
         is_tflite = _is_tflite_file(self.model)
-        if is_vgf_file(self.model):
-            model = VGFModel(self.model)
-        else:
-            converted_model_path = transform_front_end_model(
-                self.model,
-                _get_front_end_output_dir(self.context.output_dir, self.model),
-                enable_quantization=self.cfg.backend_config.get(
-                    "nx-performance-estimator", {}
-                ).get("enable_quantization", True),
-                output_format="mlir-text" if is_tflite else None,
-                emit_debug_info=True if is_tflite else None,
-            )
-            model = _wrap_compatibility_model(converted_model_path)
+        collected = self.runtime_collection.collect(self.context.output_dir)
+        model = _wrap_compatibility_model(collected.model)
 
         checker = NXCompatibilityChecker(
-            self.context.output_dir, self.cfg.backend_config
+            self.context.output_dir,
+            self.cfg.backend_config,
+            collection=collected,
         )
 
         comp_info = checker.check_compatibility(model)

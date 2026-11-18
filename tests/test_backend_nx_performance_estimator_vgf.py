@@ -466,7 +466,9 @@ def test_validate_gcpe_vgf_checks_descriptor_only_resources(
 @pytest.mark.parametrize("dimension", [-1, -(2**63), 544])
 def test_validate_real_vgf_shape_dimensions(tmp_path: Path, dimension: int) -> None:
     """Real encoder/decoder shapes follow the same rules as the published NSS VGF."""
-    from mlia._vendor.neural_technology import vgfpy
+    vgfpy = pytest.importorskip(
+        "vgfpy", reason="Native reader is supplied by runtime bundles"
+    )
 
     from mlia.backend.nx_performance_estimator.vgf import validate_gcpe_compatible_vgf
 

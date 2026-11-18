@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import mlia.core.output_schema as schema
@@ -22,6 +21,9 @@ from tosa_serializer import (
     TosaSerializerAttribute,
 )
 
+from mlia.backend.ml_sdk_model_converter.tosa_preparation import prepare_tosa_model
+from mlia.nx_utils.debug_metadata import get_debug_node_name
+from tosa import TosaGraph
 from mlia.backend.ml_sdk_model_converter.tosa_reader import (
     read_tosa_flatbuffer_ops,
     read_tosa_mlir_ops,
@@ -35,8 +37,9 @@ from mlia.backend.nx_performance_estimator.compat import (
     _collect_tosa_compiler_records,
     _CompilerRecord,
 )
-from mlia.backend.nx_performance_estimator.config import (
-    NXPerformanceEstimatorConfig,
+from mlia.backend.nx_performance_estimator.results import NXCollectedData
+from mlia.backend.nx_performance_estimator.results import (
+    NXPerformanceEstimatorOutputFiles,
 )
 from mlia.backend.nx_performance_estimator.debug_info import SpirvDebugNameMap
 from mlia.backend.nx_performance_estimator.provenance import (
@@ -44,6 +47,41 @@ from mlia.backend.nx_performance_estimator.provenance import (
 )
 from mlia.backend.nx_performance_estimator.statistics import NXPerformanceStats
 from mlia.backend.nx_performance_estimator.vgf import GCPEVGFSegment, GCPEVGFSegments
+
+
+def _collection(
+    model: Path,
+    segments: list[GCPEVGFSegment],
+    debug_database: Path | None = None,
+) -> NXCollectedData:
+    """Supply the same prepared facts and files as the runtime boundary."""
+    operators = None
+    if model.suffix in (".tosa", ".tosamlir"):
+        model = prepare_tosa_model(model, model.parent)
+        reader = (
+            read_tosa_mlir_ops
+            if model.suffix == ".tosamlir"
+            else read_tosa_flatbuffer_ops
+        )
+        operators = reader(model)
+    return NXCollectedData(
+        model=model,
+        vgf=segments[0].path,
+        segments=GCPEVGFSegments(segments),
+        tosa_ops=operators,
+        outputs={
+            segment.path: NXPerformanceEstimatorOutputFiles(
+                debug_database=debug_database or model.parent / "debug.dat",
+                performance_database=model.parent / "performance.dat",
+                model_performance=model.parent / "model.json",
+            )
+            for segment in segments
+        },
+        instructions={
+            segment.path: segment.path.with_suffix(".instructions")
+            for segment in segments
+        },
+    )
 
 
 @pytest.mark.parametrize("source_attribution", [True, False])
@@ -116,7 +154,22 @@ def advice_mock(monkeypatch: pytest.MonkeyPatch) -> Mock:
     ],
 )
 @pytest.mark.parametrize("suffix", [".tosa", ".tosamlir"])
-@pytest.mark.parametrize("original_label", ["", "shared", "layer_42", "conv(foo)"])
+@pytest.mark.parametrize(
+    "original_label",
+    [
+        "",
+        "shared",
+        "layer_42",
+        "conv(foo)",
+        json.dumps(
+            {
+                "aten_info": {"node_name": "conv", "operator_name": "aten.convolution"},
+                "nn_module_stack": {"layer": ["model.conv", "Conv2d"]},
+                "stack_trace": "model.py:12",
+            }
+        ),
+    ],
+)
 def test_tosa_compatibility_scenarios(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -163,16 +216,31 @@ def test_tosa_compatibility_scenarios(
         model.write_bytes(serializer.serialize())
         reader = read_tosa_flatbuffer_ops
     original_bytes = model.read_bytes()
-    labels = [f"{original_label or 'unknown'}_{i}" for i in range(2)]
-    checker = NXCompatibilityChecker(tmp_path)
-    prepared = checker._prepare_tosa_model(model)
+    prefix = get_debug_node_name(original_label) or original_label or "unknown"
+    labels = [f"{prefix}_{i}" for i in range(2)]
+    prepared = prepare_tosa_model(model, tmp_path)
     assert [op.loc for op in reader(prepared).values()] == labels
     assert model.read_bytes() == original_bytes
-    module = "mlia.backend.nx_performance_estimator.compat"
-    reader_mock = Mock(wraps=reader)
-    monkeypatch.setattr(f"{module}.{reader.__name__}", reader_mock)
-    monkeypatch.setattr(f"{module}.get_ml_sdk_model_converter_path", lambda: tmp_path)
-    vgf = tmp_path / "model.vgf"
+    if get_debug_node_name(original_label):
+        if suffix == ".tosa":
+            graph = TosaGraph.TosaGraph.GetRootAs(prepared.read_bytes())
+            raw_location = (
+                graph.Regions(0).Blocks(0).Operators(0).Location().Text().decode()
+            )
+        else:
+            from mlia.backend.ml_sdk_model_converter.tosa_reader import _RE_MLIR_OP_LINE
+
+            first = next(
+                match
+                for line in prepared.read_text().splitlines()
+                if (match := _RE_MLIR_OP_LINE.search(line))
+            )
+            raw_location = json.loads(first[4])
+        metadata = json.loads(raw_location)
+        expected_metadata = json.loads(original_label)
+        expected_metadata["aten_info"]["node_name"] = labels[0]
+        assert metadata == expected_metadata
+
     advice_record = NXAdviceRecord(
         "advice/segment_0/spirv_42",
         "performance",
@@ -180,42 +248,31 @@ def test_tosa_compatibility_scenarios(
         "Model advice",
         "source_operator/segment_0/spirv-42",
     )
-    advice_mock.side_effect = lambda _path, advice: advice.append(advice_record)
+    advice_mock.side_effect = lambda _path, advice, **_kwargs: advice.append(
+        advice_record
+    )
 
-    def convert(annotated: Path, output_dir: Path) -> Path:
-        assert annotated != model
-        assert annotated.suffix == suffix
-        assert output_dir == tmp_path
-        assert [op.loc for op in reader(annotated).values()] == labels
-        assert model.read_bytes() == original_bytes
-        return vgf
+    segments = [
+        GCPEVGFSegment(
+            index,
+            f"region_{index}",
+            tmp_path / f"split_{index}.vgf",
+            SpirvDebugNameMap(
+                spirv_id_to_debug_name={"42": label},
+                debug_name_to_spirv_ids={label: ["42"]},
+            ),
+            [],
+        )
+        for index, label in enumerate(
+            [
+                labels[0],
+                json.dumps({"aten_info": {"node_name": labels[1]}}),
+                "missing",
+            ]
+        )
+    ]
 
-    monkeypatch.setattr(f"{module}.MLSDKModelConverter", Mock(return_value=convert))
-
-    def prepare_segments(path: Path, _output_dir: Path) -> list[GCPEVGFSegment]:
-        assert path == vgf
-        advice_mock.assert_not_called()
-        return [
-            GCPEVGFSegment(
-                index,
-                f"region_{index}",
-                tmp_path / f"split_{index}.vgf",
-                SpirvDebugNameMap(
-                    spirv_id_to_debug_name={"42": label},
-                    debug_name_to_spirv_ids={label: ["42"]},
-                ),
-                [],
-            )
-            for index, label in enumerate(
-                [
-                    labels[0],
-                    json.dumps({"aten_info": {"node_name": labels[1]}}),
-                    "missing",
-                ]
-            )
-        ]
-
-    monkeypatch.setattr(f"{module}.prepare_gcpe_compatible_vgfs", prepare_segments)
+    checker = NXCompatibilityChecker(tmp_path, collection=_collection(model, segments))
     debug_db = {
         table: {
             str(i): [label]
@@ -231,15 +288,11 @@ def test_tosa_compatibility_scenarios(
         for compiler_labels in label_table.values():
             compiler_labels.append("")
     monkeypatch.setattr(
-        checker, "_run_estimator_debug_database", Mock(return_value=debug_db)
+        checker, "_read_estimator_debug_database", Mock(return_value=debug_db)
     )
 
     compatibility = checker.check_compatibility(TOSAModel(model))
-    assert [call.args[0] for call in reader_mock.call_args_list] == [model, prepared]
-    assert all(
-        record.display_label == (original_label or "unknown")
-        for record in compatibility.get_records()
-    )
+    assert all(record.display_label == prefix for record in compatibility.get_records())
     output = compatibility.to_standardized_output(model)
 
     result = output["results"][0]
@@ -270,9 +323,10 @@ def test_tosa_compatibility_scenarios(
     assert set(entities) == {schema.tosa_source_operator_id(i) for i in range(2)}
     for i, placement in enumerate(placements):
         assert entities[schema.tosa_source_operator_id(i)].get("placement") == placement
-        assert entities[schema.tosa_source_operator_id(i)]["attributes"][
-            "display_label"
-        ] == (original_label or "unknown")
+        assert (
+            entities[schema.tosa_source_operator_id(i)]["attributes"]["display_label"]
+            == prefix
+        )
     assert {check["entity_id"] for check in result["checks"]} == {
         schema.tosa_source_operator_id(i)
         for i, placement in enumerate(placements)
@@ -311,18 +365,14 @@ def test_prepare_tosa_model_validates_version(
     ).serialize()
     model.write_bytes(original)
     serializer = Mock(wraps=TosaSerializer)
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.compat.TosaSerializer", serializer
-    )
-    checker = NXCompatibilityChecker(tmp_path)
-
+    monkeypatch.setattr("tosa_serializer.TosaSerializer", serializer)
     if supported:
-        prepared = checker._prepare_tosa_model(model)
+        prepared = prepare_tosa_model(model, tmp_path)
         assert prepared.is_file()
         serializer.assert_called_once()
     else:
         with pytest.raises(ValueError, match="Unsupported TOSA version"):
-            checker._prepare_tosa_model(model)
+            prepare_tosa_model(model, tmp_path)
         serializer.assert_not_called()
         assert not (tmp_path / "versioned_processed.tosa").exists()
     assert model.read_bytes() == original
@@ -498,16 +548,6 @@ def test_compatibility_output_marks_operator_percentage_unavailable_without_reco
     validate_standardized_output(output)
 
 
-def test_tosa_unique_location_uses_explicit_unknown_prefix_for_empty_locations(
-    tmp_path: Path,
-) -> None:
-    """Location-less public converter MLIR should not produce bare '_<id>' names."""
-    checker = NXCompatibilityChecker(tmp_path)
-
-    assert checker._get_tosa_unique_location("", 97) == "unknown_00097"
-    assert checker._get_tosa_unique_location("unknown", 97) == "unknown_00097"
-
-
 def test_vgf_compatibility_uses_estimator_debug_database(
     tmp_path: Path, monkeypatch, advice_mock: Mock
 ) -> None:
@@ -521,42 +561,23 @@ def test_vgf_compatibility_uses_estimator_debug_database(
         "VGF advice",
         "source_operator/segment_0/spirv-42",
     )
-    advice_mock.side_effect = lambda _path, advice: advice.append(advice_record)
+    advice_mock.side_effect = lambda _path, advice, **_kwargs: advice.append(
+        advice_record
+    )
     debug_db_path = tmp_path / "model_debug_database.dat"
     debug_db_path.touch()
-    converter = Mock()
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.compat.MLSDKModelConverter", converter
-    )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.compat.prepare_gcpe_compatible_vgfs",
-        lambda *_args: GCPEVGFSegments(
-            [
-                GCPEVGFSegment(
-                    segment_index=0,
-                    segment_name="main",
-                    path=vgf_path,
-                    debug_names=SpirvDebugNameMap(),
-                    structural_source_operator_ids=[
-                        "source_operator/segment_0/spirv-42"
-                    ],
-                )
-            ]
-        ),
+    segments = GCPEVGFSegments(
+        [
+            GCPEVGFSegment(
+                segment_index=0,
+                segment_name="main",
+                path=vgf_path,
+                debug_names=SpirvDebugNameMap(),
+                structural_source_operator_ids=["source_operator/segment_0/spirv-42"],
+            )
+        ]
     )
 
-    def fake_gc_run(output_root, backend_config, vgf_file, output_name):
-        assert output_root == tmp_path
-        assert backend_config.system_config == NXPerformanceEstimatorConfig.DEFAULT
-        assert backend_config.compiler_config == NXPerformanceEstimatorConfig.DEFAULT
-        assert vgf_file == vgf_path
-        assert output_name == "model"
-        return SimpleNamespace(debug_database=debug_db_path)
-
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.compat.run_nx_performance_estimator",
-        fake_gc_run,
-    )
     monkeypatch.setattr(
         "mlia.backend.nx_performance_estimator.compat."
         "NXDebugDatabaseParser.parse_debug_database",
@@ -579,11 +600,15 @@ def test_vgf_compatibility_uses_estimator_debug_database(
                 "compiler_config": "",
             }
         },
+        collection=_collection(vgf_path, segments, debug_db_path),
     )
 
     compatibility = checker.check_compatibility(VGFModel(vgf_path))
-    advice_mock.assert_called_once_with(vgf_path, compatibility.advice)
-    converter.assert_not_called()
+    advice_mock.assert_called_once_with(
+        vgf_path,
+        compatibility.advice,
+        instructions=vgf_path.with_suffix(".instructions"),
+    )
     output = compatibility.to_standardized_output(
         vgf_path,
         backend_config={"ml-sdk-model-converter": {}, "nx-performance-estimator": {}},
@@ -617,22 +642,16 @@ def test_tosa_compatibility_skips_trivial_records(
         ': () -> tensor<1xi32> loc("constant")\n',
         encoding="utf-8",
     )
-    module = "mlia.backend.nx_performance_estimator.compat"
-    monkeypatch.setattr(f"{module}.get_ml_sdk_model_converter_path", lambda: tmp_path)
     vgf = tmp_path / "converted.vgf"
-    monkeypatch.setattr(
-        f"{module}.MLSDKModelConverter", Mock(return_value=Mock(return_value=vgf))
-    )
-    monkeypatch.setattr(
-        f"{module}.prepare_gcpe_compatible_vgfs",
-        lambda *_: [GCPEVGFSegment(0, "main", vgf, SpirvDebugNameMap(), [])],
-    )
+    segments = [GCPEVGFSegment(0, "main", vgf, SpirvDebugNameMap(), [])]
     checker = NXCompatibilityChecker(
-        tmp_path, {"nx-performance-estimator": {"skip_trivial_ops": True}}
+        tmp_path,
+        {"nx-performance-estimator": {"skip_trivial_ops": True}},
+        collection=_collection(model, segments),
     )
     monkeypatch.setattr(
         checker,
-        "_run_estimator_debug_database",
+        "_read_estimator_debug_database",
         Mock(
             return_value={
                 "tosa_op_id_to_api_labels": {
@@ -687,16 +706,15 @@ def test_vgf_compatibility_skips_trivial_records(
         debug_name_to_spirv_ids={"known": ["10"], "constant": ["11"]},
     )
     source_ids = [schema.vgf_source_operator_id(0, value) for value in (10, 11)]
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.compat.prepare_gcpe_compatible_vgfs",
-        lambda *_: [GCPEVGFSegment(0, "main", model, debug_names, source_ids)],
-    )
+    segments = [GCPEVGFSegment(0, "main", model, debug_names, source_ids)]
     checker = NXCompatibilityChecker(
-        tmp_path, {"nx-performance-estimator": {"skip_trivial_ops": True}}
+        tmp_path,
+        {"nx-performance-estimator": {"skip_trivial_ops": True}},
+        collection=_collection(model, segments),
     )
     monkeypatch.setattr(
         checker,
-        "_run_estimator_debug_database",
+        "_read_estimator_debug_database",
         Mock(
             return_value={
                 "tosa_op_id_to_api_labels": {
@@ -763,19 +781,12 @@ def test_compiler_record_without_labels_preserves_unattributed_placement(
     module = "mlia.backend.nx_performance_estimator.compat"
     provenance_mock = Mock(wraps=source_provenance_from_api_label)
     monkeypatch.setattr(f"{module}.source_provenance_from_api_label", provenance_mock)
-    monkeypatch.setattr(f"{module}.get_ml_sdk_model_converter_path", lambda: tmp_path)
     vgf = tmp_path / "converted.vgf"
-    monkeypatch.setattr(
-        f"{module}.MLSDKModelConverter", Mock(return_value=Mock(return_value=vgf))
-    )
-    monkeypatch.setattr(
-        f"{module}.prepare_gcpe_compatible_vgfs",
-        lambda *_: [GCPEVGFSegment(0, "main", vgf, SpirvDebugNameMap(), [])],
-    )
-    checker = NXCompatibilityChecker(tmp_path)
+    segments = [GCPEVGFSegment(0, "main", vgf, SpirvDebugNameMap(), [])]
+    checker = NXCompatibilityChecker(tmp_path, collection=_collection(model, segments))
     monkeypatch.setattr(
         checker,
-        "_run_estimator_debug_database",
+        "_read_estimator_debug_database",
         Mock(
             return_value={
                 "tosa_op_id_to_api_labels": {"1": ["known_0", ""]},
@@ -878,20 +889,12 @@ def test_tosa_compatibility_reports_merged_compiler_types(
         '-> tensor<1x1x1x72xi8> loc("average_pool")\n',
         encoding="utf-8",
     )
-    module = "mlia.backend.nx_performance_estimator.compat"
     vgf = tmp_path / "model.vgf"
-    monkeypatch.setattr(f"{module}.get_ml_sdk_model_converter_path", lambda: tmp_path)
-    monkeypatch.setattr(
-        f"{module}.MLSDKModelConverter", Mock(return_value=Mock(return_value=vgf))
-    )
-    monkeypatch.setattr(
-        f"{module}.prepare_gcpe_compatible_vgfs",
-        lambda *_: [GCPEVGFSegment(0, "main", vgf, SpirvDebugNameMap(), [])],
-    )
-    checker = NXCompatibilityChecker(tmp_path)
+    segments = [GCPEVGFSegment(0, "main", vgf, SpirvDebugNameMap(), [])]
+    checker = NXCompatibilityChecker(tmp_path, collection=_collection(model, segments))
     monkeypatch.setattr(
         checker,
-        "_run_estimator_debug_database",
+        "_read_estimator_debug_database",
         Mock(
             return_value={
                 "tosa_op_id_to_api_labels": {
@@ -954,26 +957,19 @@ def test_vgf_compatibility_emits_shared_provenance_entities(
         spirv_id_to_debug_name={value: debug_label for value in spirv_ids},
         debug_name_to_spirv_ids={debug_label: spirv_ids},
     )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.compat.prepare_gcpe_compatible_vgfs",
-        lambda *_args: GCPEVGFSegments(
-            [
-                GCPEVGFSegment(
-                    segment_index=7,
-                    segment_name="main",
-                    path=vgf_path,
-                    debug_names=debug_names,
-                    structural_source_operator_ids=[
-                        *source_ids,
-                        "source_operator/segment_7/spirv-61",
-                    ],
-                )
-            ]
-        ),
-    )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.compat.run_nx_performance_estimator",
-        lambda *_args, **_kwargs: SimpleNamespace(debug_database=debug_db_path),
+    segments = GCPEVGFSegments(
+        [
+            GCPEVGFSegment(
+                segment_index=7,
+                segment_name="main",
+                path=vgf_path,
+                debug_names=debug_names,
+                structural_source_operator_ids=[
+                    *source_ids,
+                    "source_operator/segment_7/spirv-61",
+                ],
+            )
+        ]
     )
     debug_db = {
         "stripe_op_id_to_op_id": {"0": ["3"]},
@@ -989,9 +985,9 @@ def test_vgf_compatibility_emits_shared_provenance_entities(
         lambda _self: debug_db,
     )
 
-    compatibility = NXCompatibilityChecker(tmp_path).check_compatibility(
-        VGFModel(vgf_path)
-    )
+    compatibility = NXCompatibilityChecker(
+        tmp_path, collection=_collection(vgf_path, segments, debug_db_path)
+    ).check_compatibility(VGFModel(vgf_path))
     output = compatibility.to_standardized_output(vgf_path)
 
     result = output["results"][0]
@@ -1072,28 +1068,19 @@ def test_shared_provenance_does_not_multiply_placement_evidence(
         spirv_id_to_debug_name={"60": "shared", "61": "shared", "62": "shader"},
         debug_name_to_spirv_ids={"shared": ["60", "61"], "shader": ["62"]},
     )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.compat.prepare_gcpe_compatible_vgfs",
-        lambda *_args: GCPEVGFSegments(
-            [
-                GCPEVGFSegment(
-                    segment_index=0,
-                    segment_name="main",
-                    path=model_path,
-                    debug_names=names,
-                    structural_source_operator_ids=[
-                        f"source_operator/segment_0/spirv-{value}"
-                        for value in ["60", "61", "62"]
-                    ],
-                )
-            ]
-        ),
-    )
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.compat.run_nx_performance_estimator",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            debug_database=tmp_path / "debug.dat"
-        ),
+    segments = GCPEVGFSegments(
+        [
+            GCPEVGFSegment(
+                segment_index=0,
+                segment_name="main",
+                path=model_path,
+                debug_names=names,
+                structural_source_operator_ids=[
+                    f"source_operator/segment_0/spirv-{value}"
+                    for value in ["60", "61", "62"]
+                ],
+            )
+        ]
     )
     monkeypatch.setattr(
         "mlia.backend.nx_performance_estimator.compat.NXDebugDatabaseParser.parse_debug_database",
@@ -1103,9 +1090,9 @@ def test_shared_provenance_does_not_multiply_placement_evidence(
             "shader_op_id_to_api_labels": {"3": [shader_label]},
         },
     )
-    compatibility = NXCompatibilityChecker(tmp_path).check_compatibility(
-        VGFModel(model_path)
-    )
+    compatibility = NXCompatibilityChecker(
+        tmp_path, collection=_collection(model_path, segments)
+    ).check_compatibility(VGFModel(model_path))
     assert len(compatibility.get_records()) == 3
     output = compatibility.to_standardized_output(model_path)
     validate_standardized_output(output)
@@ -1134,7 +1121,7 @@ def test_vgf_compatibility_preserves_segment_scoped_source_ids(
     vgf_path = tmp_path / "model.vgf"
     vgf_path.write_text("vgf", encoding="utf-8")
 
-    def gather_advice(path: Path, advice: list[NXAdviceRecord]) -> None:
+    def gather_advice(path: Path, advice: list[NXAdviceRecord], **_kwargs) -> None:
         spirv_id = 10 if path.name == "left.vgf" else 20
         advice.append(
             NXAdviceRecord(
@@ -1176,12 +1163,8 @@ def test_vgf_compatibility_preserves_segment_scoped_source_ids(
         ]
     )
     monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.compat.prepare_gcpe_compatible_vgfs",
-        lambda *_args: segments,
-    )
-    monkeypatch.setattr(
         NXCompatibilityChecker,
-        "_run_estimator_debug_database",
+        "_read_estimator_debug_database",
         lambda _self, segment: {
             "tosa_op_id_to_api_labels": {
                 "1": [labels[0] if segment.segment_index == 1 else labels[1]]
@@ -1191,9 +1174,9 @@ def test_vgf_compatibility_preserves_segment_scoped_source_ids(
         },
     )
 
-    compatibility = NXCompatibilityChecker(tmp_path).check_compatibility(
-        VGFModel(vgf_path)
-    )
+    compatibility = NXCompatibilityChecker(
+        tmp_path, collection=_collection(vgf_path, segments)
+    ).check_compatibility(VGFModel(vgf_path))
     output = compatibility.to_standardized_output(vgf_path)
 
     source_ids = {
@@ -1224,27 +1207,10 @@ def test_vgf_compatibility_preserves_segment_scoped_source_ids(
     validate_standardized_output(output)
 
 
-def test_estimator_failure_remains_a_whole_model_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The public checker must not invent operator fallback on compiler failure."""
-    from mlia.core.errors import InternalError
-
-    vgf_path = tmp_path / "model.vgf"
-    vgf_path.write_bytes(b"vgf")
-    segment = GCPEVGFSegment(
-        segment_index=0,
-        segment_name="graph",
-        path=vgf_path,
-        debug_names=SpirvDebugNameMap({}, {}),
-        structural_source_operator_ids=["source_operator/segment_0/spirv-1"],
-    )
-    module = "mlia.backend.nx_performance_estimator.compat"
-    monkeypatch.setattr(
-        f"{module}.prepare_gcpe_compatible_vgfs", lambda *_args: [segment]
-    )
-    runner = Mock(side_effect=InternalError("Graph compiler failed: unsupported graph"))
-    monkeypatch.setattr(f"{module}.run_nx_performance_estimator", runner)
-    with pytest.raises(InternalError, match="unsupported graph"):
-        NXCompatibilityChecker(tmp_path).check_compatibility(VGFModel(vgf_path))
-    runner.assert_called_once()
+def test_missing_collected_debug_database_is_an_error(tmp_path: Path) -> None:
+    """Missing runtime output must not become invented compatibility evidence."""
+    model = tmp_path / "model.vgf"
+    segment = GCPEVGFSegment(0, "graph", model, SpirvDebugNameMap(), [])
+    checker = NXCompatibilityChecker(tmp_path, collection=_collection(model, [segment]))
+    with pytest.raises(FileNotFoundError):
+        checker.check_compatibility(VGFModel(model))

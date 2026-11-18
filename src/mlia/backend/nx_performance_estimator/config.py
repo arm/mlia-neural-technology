@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from mlia.utils.filesystem import get_mlia_resource_dirs, get_mlia_resources
+
 from pathlib import Path
 
 import click
@@ -69,3 +71,12 @@ class NXPerformanceEstimatorConfig:
 
         self.system_config = make_absolute(self.system_config)
         self.compiler_config = make_absolute(self.compiler_config)
+
+
+def get_nx_resource_dir() -> Path:
+    """Get NX performance estimator resource directory."""
+    for resources_dir in get_mlia_resource_dirs():
+        candidate = resources_dir / "nx-performance-estimator"
+        if candidate.exists():
+            return candidate
+    return get_mlia_resources() / "nx-performance-estimator"

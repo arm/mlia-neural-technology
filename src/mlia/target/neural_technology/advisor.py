@@ -14,8 +14,6 @@ from mlia.core.context import Context, ExecutionContext
 from mlia.core.data_analysis import DataAnalyzer
 from mlia.core.data_collection import DataCollector
 from mlia.core.errors import ConfigurationError
-from mlia.utils.misc import summarize_list
-
 from mlia.nx_utils.filesystem import is_etrecord_file
 from mlia.target.neural_technology.config import NeuralTechnologyConfiguration
 from mlia.target.neural_technology.data_collection import (
@@ -23,6 +21,7 @@ from mlia.target.neural_technology.data_collection import (
     NeuralTechnologyPerformance,
     NeuralTechnologyProfilingData,
 )
+from mlia.utils.misc import summarize_list
 
 PROFILING_DATA_BACKEND = "neural-technology-profiling-data"
 
@@ -48,11 +47,29 @@ class NeuralTechnologyInferenceAdvisor(DefaultInferenceAdvisor):
             )
         model = self.get_model(context)
         target_cfg = self._get_target_cfg(context)
+        from mlia.target.neural_technology.execution import NXRuntimeCollection
+
+        categories = {
+            category
+            for category in (AdviceCategory.COMPATIBILITY, AdviceCategory.PERFORMANCE)
+            if context.category_enabled(category)
+        }
+        runtime_options = {
+            "runtime_collection": NXRuntimeCollection(
+                model, target_cfg.backend_config, categories
+            )
+        }
         collectors: list[DataCollector] = []
         if context.category_enabled(AdviceCategory.PERFORMANCE):
-            collectors.append(NeuralTechnologyPerformance(model, target_cfg, backend))
+            collectors.append(
+                NeuralTechnologyPerformance(
+                    model, target_cfg, backend, **runtime_options
+                )
+            )
         if context.category_enabled(AdviceCategory.COMPATIBILITY):
-            collectors.append(NeuralTechnologyCompatibility(model, target_cfg))
+            collectors.append(
+                NeuralTechnologyCompatibility(model, target_cfg, **runtime_options)
+            )
         return collectors
 
     def _get_profiling_data_collectors(
@@ -61,7 +78,8 @@ class NeuralTechnologyInferenceAdvisor(DefaultInferenceAdvisor):
         """Configure measured profiling data collection."""
         if backend != PROFILING_DATA_BACKEND:
             raise ConfigurationError(
-                f"Backend '{backend}' does not support Neural Technology profiling data."
+                f"Backend '{backend}' does not support "
+                "Neural Technology profiling data."
             )
         if context.category_enabled(AdviceCategory.COMPATIBILITY):
             raise ConfigurationError(

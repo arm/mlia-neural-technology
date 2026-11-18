@@ -16,6 +16,11 @@ The applicable licence is packaged separately in
 [`license_terms/license_agreement.txt`](license_terms/license_agreement.txt)
 and is presented by the Python installer before it installs the executable.
 
+This directory is the single maintained source for the estimator archives,
+checksums, EULA and third-party notices. The runtime recipe reads these inputs
+directly. Runtime archives and wheels contain generated copies for delivery;
+do not maintain another licence text under `resources/runtimes`.
+
 By accessing or using the software, documentation, or any other material made
 available to you by Arm on this GitHub directory, including checksum manifests
 and downloaded NX performance estimator artifacts (“Arm Deliverables”), you agree

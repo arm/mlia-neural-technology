@@ -23,7 +23,7 @@ from mlia.nx_utils.performance import NX_ENTITY_KINDS, normalize_nx_observations
 
 try:
     from mlia.backend.executorch.capture import ProfilingCapture
-    from mlia.backend.executorch.etdump import read_profiling_capture
+    from mlia.backend.executorch.execution import read_profiling_capture
     from mlia.backend.executorch.etrecord import source_operator_id
 
     from mlia.backend.neural_technology_profiling_data.executorch_runtime import (
@@ -34,7 +34,7 @@ try:
 except ImportError as exc:
     raise ConfigurationError(
         "Shared ExecuTorch profiling support is required for ETRecord/ETDump analysis. "
-        "Install mlia-neural-technology[executorch]."
+        "Install mlia-converters-pytorch in the MLIA environment."
     ) from exc
 
 from mlia.backend.neural_technology_profiling_data.executorch_source import (

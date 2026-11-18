@@ -12,16 +12,12 @@ from pathlib import Path
 import pytest
 
 from mlia.backend.nx_performance_estimator.installer import (
-    DEFAULT_LICENSE_FILE,
     InvalidDestinationError,
     InstallerOptions,
     InvalidPackageError,
     LicenseNotAcceptedError,
     UserCancelledError,
     install_package,
-)
-from mlia.backend.nx_performance_estimator.install import (
-    NXPerformanceEstimatorInstaller,
 )
 
 
@@ -532,38 +528,3 @@ def test_install_package_translates_staging_creation_failure(
 
     assert error_info.value.exit_code == 4
     assert not destination.exists()
-
-
-@pytest.mark.parametrize("eula_agreement", [False, True])
-def test_backend_adapter_calls_python_installer_directly(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    eula_agreement: bool,
-) -> None:
-    """Translate MLIA's installer callback into Python installer options."""
-    captured: dict[str, object] = {}
-
-    def fake_install(
-        package_dir: Path,
-        options: InstallerOptions,
-    ) -> Path:
-        captured["package_dir"] = package_dir
-        captured["options"] = options
-        return options.destination
-
-    monkeypatch.setattr(
-        "mlia.backend.nx_performance_estimator.install.install_package",
-        fake_install,
-    )
-
-    result = NXPerformanceEstimatorInstaller()(eula_agreement, tmp_path)
-
-    assert result == tmp_path / "nx-performance-estimator"
-    assert captured["package_dir"] == tmp_path
-    options = captured["options"]
-    assert isinstance(options, InstallerOptions)
-    assert options.eula_agreement is eula_agreement
-    assert options.interactive is (not eula_agreement)
-    assert options.force is True
-    assert options.prompt_to_proceed is False
-    assert options.license_file == DEFAULT_LICENSE_FILE

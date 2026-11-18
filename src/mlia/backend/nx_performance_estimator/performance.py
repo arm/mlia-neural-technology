@@ -8,18 +8,10 @@ import logging
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
-
-import mlia.core.output_schema as schema
-from mlia.backend.repo import get_backend_repository
-from mlia.core.performance import PerformanceEstimator, PerformanceObservations
-from mlia.utils.filesystem import sha256
-from mlia.utils.logging import log_action
-from mlia.utils.misc import summarize_list
+from typing import TYPE_CHECKING, Any
 
 import mlia
-from mlia.backend.ml_sdk_model_converter.conversion import MLSDKModelConverter
-from mlia.backend.ml_sdk_model_converter.install import get_ml_sdk_model_converter_path
+import mlia.core.output_schema as schema
 from mlia.backend.nx_performance_estimator.advice import (
     NXAdviceRecord,
     add_vgf_performance_advice,
@@ -37,10 +29,8 @@ from mlia.backend.nx_performance_estimator.output_parsing import (
 from mlia.backend.nx_performance_estimator.provenance import (
     NXProvenanceEntityBuilder,
 )
-from mlia.backend.nx_performance_estimator.runner import (
-    NXPerformanceEstimatorOutputFiles,
+from mlia.backend.nx_performance_estimator.config import (
     get_nx_resource_dir,
-    run_nx_performance_estimator,
 )
 from mlia.backend.nx_performance_estimator.statistics import (
     NXModelPerformanceStats,
@@ -50,18 +40,22 @@ from mlia.backend.nx_performance_estimator.statistics import (
 from mlia.backend.nx_performance_estimator.vgf import (
     COMPUTE_SEGMENTS_SKIPPED_WARNING,
     GCPEVGFSegment,
-    prepare_gcpe_compatible_vgfs,
 )
+from mlia.core.performance import PerformanceEstimator, PerformanceObservations
 from mlia.nx_utils.boundaries.filesystem import (
-    ensure_user_output_directory,
     write_user_output_json,
 )
-from mlia.nx_utils.filesystem import is_vgf_file
 from mlia.nx_utils.performance import (
     NX_ENTITY_KINDS,
     NX_MODEL_METRIC_UNITS,
     normalize_nx_model_metrics,
 )
+from mlia.utils.filesystem import sha256
+from mlia.utils.logging import log_action
+from mlia.utils.misc import summarize_list
+
+if TYPE_CHECKING:
+    from mlia.backend.nx_performance_estimator.results import NXCollectedData
 
 logger = logging.getLogger(__name__)
 
@@ -758,15 +752,21 @@ class NXPerformanceEstimatorPerformanceEstimator(
     resource_dir = get_nx_resource_dir()
 
     def __init__(
-        self, output_dir: Path, backend_config: dict, operator_types_mapping: dict
+        self,
+        output_dir: Path,
+        backend_config: dict,
+        operator_types_mapping: dict,
+        *,
+        collection: NXCollectedData,
     ) -> None:
         """Init performance estimator."""
         backend_options = dict(backend_config.get("nx-performance-estimator", {}))
-        self.enable_quantization = backend_options.pop("enable_quantization", None)
+        backend_options.pop("enable_quantization", None)
         self.backend_config = NXPerformanceEstimatorConfig(**backend_options)
         self.backend_config.set_config_dir(self.resource_dir)
         self.output_dir = output_dir
         self.operator_types_mapping = operator_types_mapping
+        self.collection = collection
 
     def estimate(
         self,
@@ -774,25 +774,9 @@ class NXPerformanceEstimatorPerformanceEstimator(
     ) -> NXPerformanceEstimatorPerformanceMetrics:
         """Estimate performance."""
         with log_action("Getting the performance data..."):
-            model_path = (
-                Path(model.model_path) if hasattr(model, "model_path") else model
-            )
-
-            # Check the file extension to see if we've been given a vgf file
-            if is_vgf_file(model_path):
-                vgf_file = model_path
-            # Otherwise try to convert the file to vgf
-            else:
-                vgf_file = self._run_ml_sdk_model_converter(model_path)
-
-            gcpe_segments = prepare_gcpe_compatible_vgfs(
-                vgf_file, self.output_dir / "gcpe-vgf-segments"
-            )
-            skipped_compute_segments = getattr(
-                gcpe_segments, "skipped_compute_segments", []
-            )
             return self._estimate_gcpe_segments(
-                gcpe_segments, model_path.stem, skipped_compute_segments
+                self.collection.segments,
+                self.collection.segments.skipped_compute_segments,
             )
 
     def _add_segment_advice(
@@ -800,7 +784,11 @@ class NXPerformanceEstimatorPerformanceEstimator(
     ) -> None:
         """Gather prepared-segment advice and restore original segment IDs."""
         segment_advice: list[NXAdviceRecord] = []
-        add_vgf_performance_advice(segment.path, segment_advice)
+        add_vgf_performance_advice(
+            segment.path,
+            segment_advice,
+            instructions=self.collection.instructions[segment.path],
+        )
         for record in segment_advice:
             entity_id = record.entity_id
             if entity_id is not None:
@@ -825,7 +813,6 @@ class NXPerformanceEstimatorPerformanceEstimator(
     def _estimate_gcpe_segments(
         self,
         gcpe_segments: list[GCPEVGFSegment],
-        output_name: str,
         skipped_compute_segments: list[int] | None = None,
     ) -> NXPerformanceEstimatorPerformanceMetrics:
         if not gcpe_segments:
@@ -836,14 +823,7 @@ class NXPerformanceEstimatorPerformanceEstimator(
         segment_databases: list[NXSegmentPerformanceDatabase] = []
         for gcpe_segment in gcpe_segments:
             self._add_segment_advice(advice, gcpe_segment)
-            segment_output_name = (
-                output_name
-                if len(gcpe_segments) == 1
-                else f"{output_name}_segment_{gcpe_segment.segment_index}"
-            )
-            output = self._run_nx_performance_estimator(
-                gcpe_segment.path, segment_output_name
-            )
+            output = self.collection.outputs[gcpe_segment.path]
             perf_db_parser = NXPerformanceDatabaseParser(
                 db_path=Path(output.performance_database)
             )
@@ -892,32 +872,6 @@ class NXPerformanceEstimatorPerformanceEstimator(
             self.output_dir / "nx_performance_statistics.json",
         )
         return metrics
-
-    def _run_ml_sdk_model_converter(self, model_path: Path) -> Path:
-        """Run the ML SDK Model Converter and return the path to the SPIR-V file."""
-        vmc_path = get_ml_sdk_model_converter_path()
-        if vmc_path is None:
-            backend_repo = get_backend_repository()
-            vmc_path, _ = backend_repo.get_backend_settings("ml-sdk-model-converter")
-        output_dir = self.output_dir / "ml-sdk-model-converter"
-        ensure_user_output_directory(output_dir)
-
-        model_converter = MLSDKModelConverter(
-            vmc_path, enable_quantization=self.enable_quantization
-        )
-        vgf_file = model_converter(model_path, output_dir)
-        return vgf_file
-
-    def _run_nx_performance_estimator(
-        self, vgf_file: Path, output_name: str
-    ) -> NXPerformanceEstimatorOutputFiles:
-        """Run the NX Performance Estimator and return the output files."""
-        return run_nx_performance_estimator(
-            self.output_dir,
-            self.backend_config,
-            vgf_file,
-            output_name,
-        )
 
     def json_dump(self, stats_per_chain: dict, output_file_path: Path) -> None:
         """Make a json dump of the stats_per_chain dict."""

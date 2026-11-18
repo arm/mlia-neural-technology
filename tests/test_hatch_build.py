@@ -6,16 +6,17 @@ from __future__ import annotations
 
 import hashlib
 import importlib
-import platform
-import stat
+import json
 import sys
 import tarfile
+from collections.abc import Generator
 from pathlib import Path
-from types import ModuleType
-from typing import Generator, cast
+from types import ModuleType, SimpleNamespace
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
+from mlia.core.errors import ConfigurationError
 from packaging import tags
 
 try:
@@ -48,7 +49,7 @@ def hatch_build(monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType, None, 
         monkeypatch.setitem(sys.modules, module_name, ModuleType(module_name))
 
     interface_module = ModuleType("hatchling.builders.hooks.plugin.interface")
-    setattr(interface_module, "BuildHookInterface", object)
+    interface_module.__dict__["BuildHookInterface"] = object
     monkeypatch.setitem(
         sys.modules,
         "hatchling.builders.hooks.plugin.interface",
@@ -56,7 +57,7 @@ def hatch_build(monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType, None, 
     )
 
     metadata_interface_module = ModuleType("hatchling.metadata.plugin.interface")
-    setattr(metadata_interface_module, "MetadataHookInterface", object)
+    metadata_interface_module.__dict__["MetadataHookInterface"] = object
     monkeypatch.setitem(
         sys.modules,
         "hatchling.metadata.plugin.interface",
@@ -72,31 +73,6 @@ def hatch_build(monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType, None, 
         sys.modules["hatch_build"] = cast(ModuleType, old_hatch_build)
     else:
         sys.modules.pop("hatch_build", None)
-
-
-def _read_expected_sha256(path: Path) -> tuple[str, str]:
-    content = path.read_text(encoding="utf-8").strip()
-    parts = content.split()
-    assert len(parts) >= 2
-    return parts[0], parts[1]
-
-
-def _create_estimator_archive(path: Path, system: str) -> None:
-    """Create a platform-specific estimator archive with an extra member."""
-    source = path.parent / "archive-source"
-    source.mkdir(parents=True, exist_ok=True)
-    executable = (
-        "graph-compiler-performance-estimator.exe"
-        if system == "Windows"
-        else "graph-compiler-performance-estimator"
-    )
-    executable_path = source / executable
-    executable_path.write_text("estimator", encoding="utf-8")
-    executable_path.chmod(executable_path.stat().st_mode | stat.S_IXUSR)
-    (source / "metadata.txt").write_text("metadata", encoding="utf-8")
-    with tarfile.open(path, "w:gz") as archive:
-        archive.add(executable_path, arcname=executable)
-        archive.add(source / "metadata.txt", arcname="metadata.txt")
 
 
 def test_metadata_hook_update_uses_commit_hash(
@@ -214,35 +190,18 @@ def test_pyproject_registers_readme_metadata_hook() -> None:
     assert "readme" not in pyproject["project"]
 
 
-def test_wheel_includes_nx_estimator_archive_and_excludes_public_artifacts() -> None:
-    """Wheel metadata should vendor only the platform's NX estimator archive."""
+def test_frontend_wheel_bundles_runtimes_without_toolchain_dependencies() -> None:
+    """Frontend builds bundle inert runtime archives without installing toolchains."""
     pyproject = tomllib.loads(
         (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     )
-    wheel_target = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]
-
-    vendor_dir = PROJECT_ROOT / "src/mlia/_vendor/artifacts/nx-performance-estimator"
-    current_platform = platform.system()
-    assert current_platform in PLATFORM_SHA256_FILES
-
-    for sha256_filename in PLATFORM_SHA256_FILES.values():
-        expected_sha, expected_name = _read_expected_sha256(
-            vendor_dir / sha256_filename
-        )
-        assert expected_sha
-        assert expected_name.endswith(".tar.gz")
-
-    _, selected_name = _read_expected_sha256(
-        vendor_dir / PLATFORM_SHA256_FILES[current_platform]
+    build = pyproject["tool"]["hatch"]["build"]
+    assert "src/mlia/_vendor/**" in build["targets"]["wheel"]["exclude"]
+    assert build["hooks"]["custom"]["path"] == "runtime/hatch_runtime.py"
+    assert all(
+        dependency.startswith(("mlia>=", "mlia=="))
+        for dependency in pyproject["project"]["dependencies"]
     )
-    assert (vendor_dir / selected_name).is_file()
-    assert (vendor_dir / "license_terms/license_agreement.txt").is_file()
-    assert "src/mlia" in wheel_target["only-include"]
-
-    excluded_paths = set(wheel_target["exclude"])
-    assert "src/mlia/_vendor/artifacts/ml-sdk-model-converter/**" in excluded_paths
-    assert "src/mlia/_vendor/artifacts/tosa-flatbuffers/**" in excluded_paths
-    assert all("nx-performance-estimator" not in path for path in excluded_paths)
 
 
 @pytest.mark.parametrize(
@@ -261,7 +220,6 @@ def test_linux_wheel_enforces_glibc_baseline(
     wheel_platform: str,
 ) -> None:
     """Linux wheels require Ubuntu 24.04's glibc or the newer build baseline."""
-    monkeypatch.setattr(hatch_build.platform, "system", lambda: "Linux")
     monkeypatch.setattr(
         tags,
         "sys_tags",
@@ -272,17 +230,7 @@ def test_linux_wheel_enforces_glibc_baseline(
             ]
         ),
     )
-    monkeypatch.setattr(hatch_build, "ARTIFACTS", {})
-    monkeypatch.setattr(
-        hatch_build, "_build_vgfpy", lambda _root: tmp_path / "vgfpy.so"
-    )
-    hook = hatch_build.CustomBuildHook.__new__(hatch_build.CustomBuildHook)
-    hook.root = str(tmp_path)
-    build_data: dict[str, object] = {}
-
-    hook.initialize("0.0.0", build_data)
-
-    assert build_data["tag"] == f"cp312-cp312-{wheel_platform}"
+    assert hatch_build._linux_wheel_tag() == f"cp312-cp312-{wheel_platform}"
 
 
 def test_linux_wheel_rejects_non_glibc_builds(
@@ -291,21 +239,13 @@ def test_linux_wheel_rejects_non_glibc_builds(
     tmp_path: Path,
 ) -> None:
     """A musl build cannot be advertised as compatible with glibc."""
-    monkeypatch.setattr(hatch_build.platform, "system", lambda: "Linux")
     monkeypatch.setattr(
         tags,
         "sys_tags",
         lambda: iter([tags.Tag("cp312", "cp312", "musllinux_1_2_x86_64")]),
     )
-    build_native = Mock()
-    monkeypatch.setattr(hatch_build, "_build_vgfpy", build_native)
-    hook = hatch_build.CustomBuildHook.__new__(hatch_build.CustomBuildHook)
-    hook.root = str(tmp_path)
-
     with pytest.raises(RuntimeError, match="glibc"):
-        hook.initialize("0.0.0", {})
-
-    build_native.assert_not_called()
+        hatch_build._linux_wheel_tag()
 
 
 def test_build_vgfpy_configures_and_builds_pinned_source(
@@ -353,177 +293,128 @@ def test_build_vgfpy_configures_and_builds_pinned_source(
     ]
 
 
-def test_build_hook_force_includes_native_and_estimator_artifacts(
-    hatch_build: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The wheel must include vgfpy and the platform's estimator archive."""
-    vgfpy = (
-        PROJECT_ROOT / f"vgfpy{hatch_build.importlib.machinery.EXTENSION_SUFFIXES[0]}"
+@pytest.mark.parametrize("target", ["wheel", "sdist"])
+def test_runtime_hook_includes_multiple_versions(tmp_path: Path, target: str) -> None:
+    """Deliver every supplied runtime version and reject missing or changed archives."""
+    spec = importlib.util.spec_from_file_location(
+        "runtime_build_hook", PROJECT_ROOT / "runtime/hatch_runtime.py"
     )
-    monkeypatch.setattr(hatch_build, "_build_vgfpy", lambda _root: vgfpy)
-    hook = hatch_build.CustomBuildHook.__new__(hatch_build.CustomBuildHook)
-    hook.root = str(PROJECT_ROOT)
-    build_data: dict[str, object] = {}
-
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    hook = module.RuntimeBuildHook(
+        str(tmp_path),
+        {},
+        Mock(),
+        SimpleNamespace(name="mlia-neural-technology", version="0.1.0"),
+        str(tmp_path / "dist"),
+        target,
+    )
+    for release in ("1", "2"):
+        bundle = tmp_path / "src/mlia/resources/runtimes" / release
+        bundle.mkdir(parents=True)
+        (bundle / "worker-1-py3-none-any.whl").write_bytes(release.encode())
+        (bundle / "definition.runtime.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "id": f"test/runtime@{release}",
+                    "python": "3.12",
+                    "platform": "linux",
+                    "package": "worker==1",
+                    "operations": {
+                        "run": {"entrypoint": "worker:run", "result_schema": "test/1"}
+                    },
+                    "wheels": [
+                        {
+                            "source": "worker-1-py3-none-any.whl",
+                            "sha256": hashlib.sha256(release.encode()).hexdigest(),
+                        }
+                    ],
+                }
+            )
+        )
+    build_data: dict[str, Any] = {}
     hook.initialize("0.0.0", build_data)
-
-    force_include = build_data["force_include"]
-    assert isinstance(force_include, dict)
-    assert force_include[vgfpy.name] == f"mlia/_vendor/neural_technology/{vgfpy.name}"
-    assert vgfpy.name not in force_include.values()
-    assert build_data["pure_python"] is False
-    assert build_data["infer_tag"] is True
-    vendor_dir = PROJECT_ROOT / "src/mlia/_vendor/artifacts/nx-performance-estimator"
-    _, selected_name = _read_expected_sha256(
-        vendor_dir / PLATFORM_SHA256_FILES[platform.system()]
-    )
-    archive = vendor_dir / selected_name
-    assert force_include[str(archive.relative_to(PROJECT_ROOT))] == (
-        f"mlia/_vendor/artifacts/nx-performance-estimator/{archive.name}"
-    )
-
-
-@pytest.mark.parametrize(
-    ("system", "sha256_filename", "archive_name"),
-    (
-        ("Linux", ".sha256.linux", "estimator-linux.tar.gz"),
-        ("Windows", ".sha256.windows", "estimator-windows.tar.gz"),
-    ),
-)
-def test_build_hook_selects_platform_checksum_metadata(
-    hatch_build: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    system: str,
-    sha256_filename: str,
-    archive_name: str,
-) -> None:
-    """The runtime hook should select and validate metadata for its platform."""
-    vendor_dir = tmp_path / "src/mlia/_vendor/artifacts/nx-performance-estimator"
-    vendor_dir.mkdir(parents=True)
-    archive = vendor_dir / archive_name
-    _create_estimator_archive(archive, system)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (vendor_dir / sha256_filename).write_text(
-        f"{digest}  {archive_name}\n", encoding="utf-8"
-    )
-
-    vgfpy = tmp_path / f"vgfpy{hatch_build.importlib.machinery.EXTENSION_SUFFIXES[0]}"
-    monkeypatch.setattr(hatch_build, "_build_vgfpy", lambda _root: vgfpy)
-    monkeypatch.setattr(hatch_build.platform, "system", lambda: system)
-    hook = hatch_build.CustomBuildHook.__new__(hatch_build.CustomBuildHook)
-    hook.root = str(tmp_path)
-    build_data: dict[str, object] = {}
-
-    hook.initialize("0.0.0", build_data)
-
-    force_include = build_data["force_include"]
-    assert isinstance(force_include, dict)
-    assert force_include[str(archive.relative_to(tmp_path))] == (
-        f"mlia/_vendor/artifacts/nx-performance-estimator/{archive_name}"
-    )
-
-
-def test_build_hook_rejects_estimator_archive_without_root_executable(
-    hatch_build: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Fail a build whose estimator executable is not at the archive root."""
-    vendor_dir = tmp_path / "src/mlia/_vendor/artifacts/nx-performance-estimator"
-    vendor_dir.mkdir(parents=True)
-    archive = vendor_dir / "estimator-linux.tar.gz"
-    payload = tmp_path / "graph-compiler-performance-estimator"
-    payload.write_text("estimator", encoding="utf-8")
-    with tarfile.open(archive, "w:gz") as tar:
-        tar.add(payload, arcname="payload/graph-compiler-performance-estimator")
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (vendor_dir / ".sha256.linux").write_text(
-        f"{digest}  {archive.name}\n", encoding="utf-8"
-    )
-
-    monkeypatch.setattr(
-        hatch_build, "_build_vgfpy", lambda _root: tmp_path / "vgfpy.so"
-    )
-    monkeypatch.setattr(hatch_build.platform, "system", lambda: "Linux")
-    hook = hatch_build.CustomBuildHook.__new__(hatch_build.CustomBuildHook)
-    hook.root = str(tmp_path)
-
-    with pytest.raises(RuntimeError, match="graph-compiler-performance-estimator"):
+    prefix = "" if target == "wheel" else "src/"
+    assert set(build_data["force_include"].values()) == {
+        f"{prefix}mlia/resources/runtimes/{release}/{filename}"
+        for release in ("1", "2")
+        for filename in (
+            "worker-1-py3-none-any.whl",
+            "definition.runtime.json",
+        )
+    }
+    archive = bundle / "worker-1-py3-none-any.whl"
+    archive.write_bytes(b"changed")
+    with pytest.raises(ConfigurationError, match="hash mismatch"):
+        hook.initialize("0.0.0", {})
+    archive.unlink()
+    with pytest.raises(ConfigurationError, match="Missing wheel"):
         hook.initialize("0.0.0", {})
 
 
-def test_build_hook_rejects_empty_estimator_executable(
-    hatch_build: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+@pytest.mark.parametrize("compatible", [True, False])
+def test_sdist_preserves_native_reader_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compatible: bool
 ) -> None:
-    """Fail a build whose root-level estimator executable is empty."""
-    vendor_dir = tmp_path / "src/mlia/_vendor/artifacts/nx-performance-estimator"
-    vendor_dir.mkdir(parents=True)
-    archive = vendor_dir / "estimator-linux.tar.gz"
+    """A prepared reader retains its original ABI/platform or rejects the host."""
+    spec = importlib.util.spec_from_file_location(
+        "runtime_build_hook", PROJECT_ROOT / "runtime/hatch_runtime.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "runtime_resource_files", lambda *args: {})
+    original = tags.Tag("cp312", "cp312", "manylinux_2_39_x86_64")
+    host = original if compatible else tags.Tag("cp312", "cp312", "linux_aarch64")
+    monkeypatch.setattr(tags, "sys_tags", lambda: iter([host]))
+    (tmp_path / "PKG-INFO").touch()
+    (tmp_path / "CMakeLists.txt").touch()
+    (tmp_path / "hatch_build.py").write_text(
+        "def _linux_wheel_tag():\n    raise AssertionError('Do not retag a prepared reader')\n"
+    )
+    prepared = tmp_path / "src/mlia/_vendor/neural_technology"
+    prepared.mkdir(parents=True)
+    (prepared / "vgfpy.so").touch()
+    (prepared / "vgfpy-wheel-tag.txt").write_text(str(original))
+    hook = module.RuntimeBuildHook(
+        str(tmp_path),
+        {},
+        Mock(),
+        SimpleNamespace(name="mlia-neural-technology", version="0.1.0"),
+        str(tmp_path / "dist"),
+        "wheel",
+    )
+    build_data: dict[str, Any] = {}
+    if compatible:
+        hook.initialize("0.0.0", build_data)
+        assert build_data["tag"] == str(original)
+        assert not build_data["pure_python"]
+    else:
+        with pytest.raises(ValueError, match="incompatible with this build host"):
+            hook.initialize("0.0.0", build_data)
+
+
+@pytest.mark.parametrize("content", [b"", b"estimator"])
+def test_runtime_gcpe_extraction(tmp_path: Path, content: bytes) -> None:
+    """Runtime preparation rejects empty tools before they enter the bundle."""
+    spec = importlib.util.spec_from_file_location(
+        "runtime_prepare", PROJECT_ROOT / "runtime/prepare.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
     executable = tmp_path / "graph-compiler-performance-estimator"
-    executable.touch()
-    with tarfile.open(archive, "w:gz") as tar:
-        tar.add(executable, arcname=executable.name)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (vendor_dir / ".sha256.linux").write_text(
-        f"{digest}  {archive.name}\n", encoding="utf-8"
-    )
-
-    monkeypatch.setattr(
-        hatch_build, "_build_vgfpy", lambda _root: tmp_path / "vgfpy.so"
-    )
-    monkeypatch.setattr(hatch_build.platform, "system", lambda: "Linux")
-    hook = hatch_build.CustomBuildHook.__new__(hatch_build.CustomBuildHook)
-    hook.root = str(tmp_path)
-
-    with pytest.raises(RuntimeError, match="graph-compiler-performance-estimator"):
-        hook.initialize("0.0.0", {})
-
-
-def test_build_hook_rejects_non_executable_estimator(
-    hatch_build: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Fail a Linux build whose estimator has no execute permission bits."""
-    vendor_dir = tmp_path / "src/mlia/_vendor/artifacts/nx-performance-estimator"
-    vendor_dir.mkdir(parents=True)
-    archive = vendor_dir / "estimator-linux.tar.gz"
-    executable = tmp_path / "graph-compiler-performance-estimator"
-    executable.write_text("estimator", encoding="utf-8")
-    executable.chmod(stat.S_IRUSR | stat.S_IWUSR)
-    with tarfile.open(archive, "w:gz") as tar:
-        tar.add(executable, arcname=executable.name)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (vendor_dir / ".sha256.linux").write_text(
-        f"{digest}  {archive.name}\n", encoding="utf-8"
-    )
-
-    monkeypatch.setattr(
-        hatch_build, "_build_vgfpy", lambda _root: tmp_path / "vgfpy.so"
-    )
-    monkeypatch.setattr(hatch_build.platform, "system", lambda: "Linux")
-    hook = hatch_build.CustomBuildHook.__new__(hatch_build.CustomBuildHook)
-    hook.root = str(tmp_path)
-
-    with pytest.raises(RuntimeError, match="not executable"):
-        hook.initialize("0.0.0", {})
-
-
-def test_build_hook_rejects_unsupported_platform(
-    hatch_build: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Unsupported systems should fail before selecting vendor metadata."""
-    vgfpy = tmp_path / f"vgfpy{hatch_build.importlib.machinery.EXTENSION_SUFFIXES[0]}"
-    monkeypatch.setattr(hatch_build, "_build_vgfpy", lambda _root: vgfpy)
-    monkeypatch.setattr(hatch_build.platform, "system", lambda: "Darwin")
-    hook = hatch_build.CustomBuildHook.__new__(hatch_build.CustomBuildHook)
-    hook.root = str(tmp_path)
-
-    with pytest.raises(RuntimeError, match="Unsupported platform 'Darwin'"):
-        hook.initialize("0.0.0", {})
+    executable.write_bytes(content)
+    archive = tmp_path / "gcpe.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(executable, arcname=executable.name)
+    destination = tmp_path / "prepared-gcpe"
+    if not content:
+        with pytest.raises(ValueError, match="non-empty GCPE"):
+            module._extract_estimator(archive, destination)
+        assert not destination.exists()
+    else:
+        module._extract_estimator(archive, destination)
+        assert destination.read_bytes() == content

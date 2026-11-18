@@ -8,10 +8,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-# Use the vendored VGF 0.10.0 binding to avoid adding a separate dependency
-# on upstream vgfpy.
-from mlia._vendor.neural_technology import vgfpy
-from mlia.backend.executorch.pte import PTEReader
+from mlia.backend.executorch.execution import read_pte_artifact
 from mlia.core.errors import ConfigurationError
 
 from mlia.backend.neural_technology_profiling_data.executorch_source import (
@@ -25,6 +22,9 @@ from mlia.backend.nx_performance_estimator.vgf import _decode_vgf, _segment_spir
 
 def vgf_segment_operators(payload: bytes) -> dict[int, set[int]]:
     """Index graph operation identities in each embedded VGF segment."""
+    # Load the vendored reader only when embedded VGF data needs decoding.
+    from mlia._vendor.neural_technology import vgfpy
+
     decoded = _decode_vgf(memoryview(payload), vgfpy, Path("companion.vgf"))
     return {
         index: {
@@ -137,9 +137,7 @@ def enrich_output(output: dict[str, Any], companion_model: Path | None = None) -
     if companion_model is None:
         return
     try:
-        reader = PTEReader(companion_model)
-        delegates = reader.delegates()
-        companion = reader.metadata()
+        delegates, companion = read_pte_artifact(companion_model)
         associations = []
         indexes = {}
         for result_index, result in enumerate(output.get("results", [])):
