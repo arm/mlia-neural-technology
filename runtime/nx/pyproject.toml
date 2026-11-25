@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [build-system]
-requires = ["hatchling", "uv-dynamic-versioning", "mlia>=0.13.2.dev59,<0.14"]
+requires = ["hatchling", "uv-dynamic-versioning", "mlia>=0.13.2.dev10,<0.14"]
 build-backend = "hatchling.build"
 
 [project]
@@ -36,10 +36,12 @@ bump = true
 
 [tool.mlia.runtime]
 id = "arm/nx/public"
+label = "NX runtime"
 python = "3.12"
 architectures = ["x86_64"]
 license = "mlia_runtime_assets/resources/licenses/GCPE-LICENSE.txt"
 
 [tool.mlia.runtime.operations."nx/execute"]
+label = "NX Performance Estimator"
 entrypoint = "mlia.backend.nx_performance_estimator.worker:run"
 result_schema = "nx/2"

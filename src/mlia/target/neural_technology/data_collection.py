@@ -23,6 +23,7 @@ from mlia.backend.nx_performance_estimator.performance import (
     NXPerformanceEstimatorPerformanceEstimator,
     NXPerformanceEstimatorPerformanceMetrics,
 )
+from mlia.core.common import AdviceCategory
 from mlia.core.data_collection import ContextAwareDataCollector
 from mlia.core.errors import ConfigurationError
 from mlia.nx_utils.filesystem import (
@@ -104,6 +105,8 @@ class NXProfilingDataResult:
 class NeuralTechnologyProfilingData(ContextAwareDataCollector):
     """Collect measured Neural Technology profiling data."""
 
+    kind = AdviceCategory.PERFORMANCE
+
     def __init__(
         self,
         profiling_data: list[Path],
@@ -146,6 +149,8 @@ class NeuralTechnologyProfilingData(ContextAwareDataCollector):
 
 class NeuralTechnologyPerformance(ContextAwareDataCollector):
     """Collect performance information."""
+
+    kind = AdviceCategory.PERFORMANCE
 
     def __init__(
         self,
@@ -228,6 +233,8 @@ class NeuralTechnologyPerformance(ContextAwareDataCollector):
 
 class NeuralTechnologyCompatibility(ContextAwareDataCollector):
     """Collect compatibility information."""
+
+    kind = AdviceCategory.COMPATIBILITY
 
     def __init__(
         self,

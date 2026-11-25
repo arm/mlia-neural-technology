@@ -7,7 +7,7 @@ dynamic = ["version", "readme"]
 description = "ML Inference Advisor NX Plugin"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "mlia>=0.13.2.dev98,<0.14"
+    "mlia>=0.13.2.dev10,<0.14"
 ]
 keywords = ["ml", "arm", "nx", "neural-technology"]
 authors = [{name = "Arm Ltd", email = "mlia@arm.com"}]
@@ -28,7 +28,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-executorch = ["mlia-converters-pytorch==0.1.6.dev23+a2e6dac"]
+executorch = ["mlia-converters-pytorch>=0.1.6.dev4"]
 
 [project.urls]
 Homepage = "https://github.com/arm/mlia-neural-technology.git"
@@ -44,7 +44,7 @@ tosa_flatbuffers = "mlia.backend.tosa_flatbuffers.plugin:TosaFlatBuffersPlugin"
 
 [build-system]
 requires = [
-    "mlia>=0.13.2.dev98,<0.14",
+    "mlia>=0.13.2.dev10,<0.14",
     "cmake==4.4.3",
     "hatchling==1.32.4",
     "pybind11==3.1.0",
@@ -169,8 +169,8 @@ test = [
     "flaky==3.8.1",
     "jsonschema==4.24.0",
     "numpy==2.1.3",
-    "mlia-converters-litert==0.1.5.dev21+9aa9100",
-    "mlia-converters-pytorch==0.1.6.dev23+a2e6dac"
+    "mlia-converters-litert>=0.1.1.dev4",
+    "mlia-converters-pytorch>=0.1.6.dev4"
 ]
 dev = [
     {include-group = "test"},
