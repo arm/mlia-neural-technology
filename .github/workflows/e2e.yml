@@ -10,16 +10,24 @@ on:
         description: Branch, tag, or commit of Arm-Debug/mlia-test-config (leave blank for main branch)
         type: string
         required: false
-      wheel-artifact:
+      WHEEL_ARTIFACT:
         description: Existing wheel artifact from this workflow run (leave blank to build a wheel)
         type: string
         required: false
+      DEPENDENCY_OVERRIDES:
+        description: "A JSON array of {dep_name: ref/pr_link} objects for E2E tests; profiling uses only the mlia override"
+        type: string
+        default: "[]"
   workflow_dispatch:
     inputs:
       TEST_CONFIG_REF:
         description: Branch, tag, or commit of Arm-Debug/mlia-test-config (leave blank for main branch)
         type: string
         required: false
+      DEPENDENCY_OVERRIDES:
+        description: "A JSON array of {dep_name: ref/pr_link} objects for E2E tests; profiling uses only the mlia override"
+        type: string
+        default: "[]"
 
 permissions:
   contents: read
@@ -55,7 +63,7 @@ env:
 jobs:
   build:
     name: Build Wheel
-    if: ${{ github.repository_owner != 'arm' && inputs.wheel-artifact == '' }}
+    if: ${{ github.repository_owner != 'arm' && inputs.WHEEL_ARTIFACT == '' }}
     runs-on: ["${{ vars.UBUNTU_RUNNER }}", "X64"]
     steps:
       - name: Import secrets from Vault
@@ -129,7 +137,7 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.prepare_e2e.result == 'success' &&
       (needs.build.result == 'success' ||
-        (needs.build.result == 'skipped' && inputs.wheel-artifact != '')) }}
+        (needs.build.result == 'skipped' && inputs.WHEEL_ARTIFACT != '')) }}
     runs-on: ["${{ vars.UBUNTU_RUNNER }}", "X64"]
     strategy:
       fail-fast: false
@@ -144,7 +152,7 @@ jobs:
       - name: Download plugin wheel
         uses: actions/download-artifact@v4
         with:
-          name: ${{ inputs.wheel-artifact || 'built-wheel' }}
+          name: ${{ inputs.WHEEL_ARTIFACT || 'built-wheel' }}
           path: dist
       - name: Import secrets from Vault
         uses: hashicorp/vault-action@v4
@@ -165,11 +173,13 @@ jobs:
           sudo apt-get install -y git-lfs jq python3-dev
       - name: Run MLIA e2e tests
         id: e2e
-        uses: Arm-Debug/mlia-test-runner/.github/actions/mlia-e2e@5dc9c9d000d90aa024ee563213c3b3c9f9e588f7
+        uses: Arm-Debug/mlia-test-runner/.github/actions/mlia-e2e@4f81e038afeaa1aeef643cc7af6493189df5c32f
         with:
           wheelPath: dist/*.whl
           testCase: ${{ toJSON(matrix) }}
           pythonVersion: ${{ env.PYTHON_VERSION }}
+          dependencyOverrides: ${{ inputs.DEPENDENCY_OVERRIDES }}
+          dependencyOverridesToken: ${{ secrets.GH_ADMIN_TOKEN }}
           gitSourceHost: ${{ vars.ARTIFACT_GIT_SOURCE_HOST }}
           gitSourceUsername: ${{ vars.ARTIFACT_GIT_SOURCE_USERNAME }}
           gitSourcePassword: ${{ env.ARTIFACT_GIT_SOURCE_PASSWORD }}
@@ -193,7 +203,7 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.prepare_e2e.result == 'success' &&
       (needs.build.result == 'success' ||
-        (needs.build.result == 'skipped' && inputs.wheel-artifact != '')) }}
+        (needs.build.result == 'skipped' && inputs.WHEEL_ARTIFACT != '')) }}
     runs-on: ["${{ vars.UBUNTU_RUNNER }}", "X64"]
     strategy:
       fail-fast: false
@@ -208,7 +218,7 @@ jobs:
       - name: Download plugin wheel
         uses: actions/download-artifact@v4
         with:
-          name: ${{ inputs.wheel-artifact || 'built-wheel' }}
+          name: ${{ inputs.WHEEL_ARTIFACT || 'built-wheel' }}
           path: dist
       - name: Import secrets from Vault
         uses: hashicorp/vault-action@v4
@@ -230,6 +240,36 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y git-lfs jq python3-dev
+      - name: Resolve profiling MLIA override
+        id: mlia_override
+        shell: bash
+        env:
+          DEPENDENCY_OVERRIDES: ${{ inputs.DEPENDENCY_OVERRIDES }}
+        run: |
+          set -euo pipefail
+          ref=$(jq -er '
+            [.[] | select(has("mlia")) | .mlia] |
+            if length == 0 then ""
+            elif length == 1 and (.[0] | type == "string" and length > 0)
+            then .[0] else error("Expected at most one non-empty mlia override") end
+          ' <<< "$DEPENDENCY_OVERRIDES")
+          if [[ "$ref" == *$'\n'* || "$ref" == *$'\r'* ]]; then
+            echo "MLIA override must be a single-line ref or PR link" >&2
+            exit 1
+          fi
+          if [[ "$ref" =~ ^https://github\.com/Arm-Debug/mlia/pull/([0-9]+)/?$ ]]; then
+            ref="refs/pull/${BASH_REMATCH[1]}/head"
+          fi
+          printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
+      - name: Checkout profiling mlia-core override
+        if: ${{ steps.mlia_override.outputs.ref != '' }}
+        uses: actions/checkout@v4
+        with:
+          repository: Arm-Debug/mlia
+          ref: ${{ steps.mlia_override.outputs.ref }}
+          token: ${{ secrets.GH_ADMIN_TOKEN }}
+          path: mlia-core-override
+          persist-credentials: false
       - name: Prepare profiling workspace
         id: profiling
         shell: bash
@@ -253,6 +293,7 @@ jobs:
         env:
           TEST_CASE: ${{ toJSON(matrix) }}
           WORK_DIRECTORY: ${{ steps.profiling.outputs.workDirectory }}
+          MLIA_OVERRIDE_REF: ${{ steps.mlia_override.outputs.ref }}
         run: |
           set -euo pipefail
           wheels=("$GITHUB_WORKSPACE"/dist/*.whl)
@@ -279,7 +320,12 @@ jobs:
             test -f "$WORK_DIRECTORY/data/$model"
             model_args=(-- "$WORK_DIRECTORY/data/$model")
           fi
-          uv run --no-project mlia check -t "$target" -b neural-technology-profiling-data \
+          override_args=()
+          if [[ -n "$MLIA_OVERRIDE_REF" ]]; then
+            override_args=(--with "$GITHUB_WORKSPACE/mlia-core-override")
+          fi
+          uv run --no-project "${override_args[@]}" mlia check \
+            -t "$target" -b neural-technology-profiling-data \
             --performance --profiling-data "$WORK_DIRECTORY/data/$profiling_data" \
             "${model_args[@]}" 2>&1 | tee "$WORK_DIRECTORY/run.log"
       - name: Upload profiling output

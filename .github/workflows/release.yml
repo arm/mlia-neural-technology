@@ -141,7 +141,7 @@ jobs:
     if: ${{ github.repository_owner != 'arm' }}
     uses: ./.github/workflows/e2e.yml
     with:
-      wheel-artifact: built-wheel
+      WHEEL_ARTIFACT: built-wheel
     secrets: inherit
 
   publish_release:
