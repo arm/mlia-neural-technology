@@ -138,7 +138,7 @@ jobs:
       ${{ !cancelled() && needs.prepare_e2e.result == 'success' &&
       (needs.build.result == 'success' ||
         (needs.build.result == 'skipped' && inputs.WHEEL_ARTIFACT != '')) }}
-    runs-on: ["${{ vars.UBUNTU_RUNNER }}", "X64"]
+    runs-on: ["${{ vars.UBUNTU_XLARGE_RUNNER }}", "X64"]
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(vars.E2E_MAX_PARALLEL || '1') }}
