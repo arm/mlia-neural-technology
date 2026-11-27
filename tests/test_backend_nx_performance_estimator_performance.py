@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -45,9 +46,9 @@ def _collection(model: Path, segments: list[GCPEVGFSegment]) -> NXCollectedData:
         tosa_ops=None,
         outputs={
             segment.path: NXPerformanceEstimatorOutputFiles(
-                performance_database=model.parent / "performance.dat",
-                debug_database=model.parent / "debug.dat",
-                model_performance=model.parent / "model.json",
+                performance_database=segment.path.parent / "performance.dat",
+                debug_database=segment.path.parent / "debug.dat",
+                model_performance=segment.path.parent / "model.json",
             )
             for segment in segments
         },
@@ -56,6 +57,102 @@ def _collection(model: Path, segments: list[GCPEVGFSegment]) -> NXCollectedData:
             for segment in segments
         },
     )
+
+
+def _placement_collection(root: Path, placements: tuple[str, ...]) -> NXCollectedData:
+    """Collected files with distinct NX estimates and no EE performance files."""
+    segments = []
+    for index, placement in enumerate(placements):
+        directory = root / str(index)
+        directory.mkdir()
+        model = directory / "model.vgf"
+        model.write_bytes(b"model")
+        model.with_suffix(".instructions").write_bytes(b"")
+        segments.append(GCPEVGFSegment(index, "graph", model, SpirvDebugNameMap(), []))
+        nx_row = "1, Add, add;\n" if placement in ("NX", "mixed") else ""
+        ee_row = "2, shader;\n" if placement in ("EE", "mixed") else ""
+        (directory / "debug.dat").write_text(
+            '<table name="tosa_op_id"><![CDATA[\n'
+            '"id", "tosa_op", "api_labels"\n' + nx_row + "]]></table>\n"
+            '<table name="shader_op_id"><![CDATA[\n'
+            '"id", "api_labels"\n' + ee_row + "]]></table>\n",
+            encoding="utf-8",
+        )
+        if nx_row:
+            (directory / "performance.dat").write_text(
+                '<![CDATA[\n"id", "totalCycles"\n]]>', encoding="utf-8"
+            )
+            counters = dict.fromkeys(
+                ("compute_cycles", "dram_footprint", "inference_time", "infs_per_sec"),
+                1,
+            )
+            counters["total_cycles"] = 10 * (index + 1)
+            (directory / "model.json").write_text(
+                json.dumps(
+                    {
+                        "compiled_size": {"value": 1},
+                        "network_performance": {
+                            name: {"value": value} for name, value in counters.items()
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+    return _collection(segments[0].path, segments)
+
+
+@pytest.mark.parametrize(
+    "placements, status, cycles",
+    [
+        (("NX",), "ok", 10),
+        (("EE",), "skipped", None),
+        (("mixed",), "partial", 10),
+        (("NX", "EE", "NX"), "partial", 40),
+        (("unknown",), "skipped", None),
+    ],
+)
+def test_estimation_reports_only_available_nx_performance(
+    tmp_path: Path, placements: tuple[str, ...], status: str, cycles: int | None
+) -> None:
+    """Return only retained NX estimates, with explicit coverage and skip warnings."""
+    collection = _placement_collection(tmp_path, placements)
+    estimator = NXPerformanceEstimatorPerformanceEstimator(
+        tmp_path,
+        {
+            "nx-performance-estimator": {
+                "system_config": "default",
+                "compiler_config": "default",
+            }
+        },
+        {},
+        collection=collection,
+    )
+    output = estimator.estimate(collection.model).to_standardized_output(
+        collection.model
+    )
+    validate_standardized_output(output)
+    result = output["results"][0]
+    assert result["status"] == status
+    assert (
+        result["status_summary"]
+        == {
+            "ok": "Completed",
+            "partial": "Partial — estimates cover accelerator execution only",
+            "skipped": "Skipped with warnings",
+        }[status]
+    )
+    metrics = {item["name"]: item.get("value") for item in result.get("metrics", [])}
+    assert metrics.get("total_cycles") == cycles
+    if status == "skipped":
+        assert not metrics and not result.get("breakdowns")
+        assert any(
+            "No operators were reported as placed on NX" in text
+            for text in result["warnings"]
+        )
+    elif status == "partial":
+        assert any("EE execution is excluded" in text for text in result["warnings"])
+    else:
+        assert not result.get("warnings")
 
 
 @pytest.mark.parametrize("positional_class", ["segment", "metrics"])
@@ -297,7 +394,11 @@ def test_nx_performance_estimator_prefixes_subgraph_ids_with_segment_and_kind(
     monkeypatch.setattr(
         "mlia.backend.nx_performance_estimator.performance.NXDebugDatabaseParser",
         MagicMock(
-            return_value=MagicMock(parse_debug_database=MagicMock(return_value={}))
+            return_value=MagicMock(
+                parse_debug_database=MagicMock(
+                    return_value={"tosa_op_id_to_api_labels": {"1": ["op"]}}
+                )
+            )
         ),
     )
     monkeypatch.setattr(

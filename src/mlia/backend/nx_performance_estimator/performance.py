@@ -171,7 +171,7 @@ class NXPerformanceEstimatorPerformanceMetrics:
     performance_db_parser: NXPerformanceDatabaseParser | None
     chain_performance_metrics: dict[str, NXOperatorPerformanceStats]
     cascade_performance_metrics: dict[str, NXOperatorPerformanceStats]
-    model_performance_stats: NXModelPerformanceStats
+    model_performance_stats: NXModelPerformanceStats | None
     segment_entities: list[NXSegmentPerformanceEntities] | None = None
     warnings: list[str] | None = None
     advice: list[NXAdviceRecord] | None = None
@@ -182,6 +182,7 @@ class NXPerformanceEstimatorPerformanceMetrics:
     extensions: dict[str, Any] = field(default_factory=dict)
     model_format: str | None = None
     description: str = "Neural Accelerator (NX) performance estimation"
+    status: schema.ResultStatus = schema.ResultStatus.OK
 
     def _build_breakdown_metrics(
         self, stats: NXOperatorPerformanceStats
@@ -269,7 +270,14 @@ class NXPerformanceEstimatorPerformanceMetrics:
         results = [
             schema.Result(
                 kind=schema.ResultKind.PERFORMANCE,
-                status=schema.ResultStatus.OK,
+                status=self.status,
+                status_summary={
+                    schema.ResultStatus.OK: "Completed",
+                    schema.ResultStatus.PARTIAL: (
+                        "Partial — estimates cover accelerator execution only"
+                    ),
+                    schema.ResultStatus.SKIPPED: "Skipped with warnings",
+                }.get(self.status),
                 producer=backend_name,
                 mode=self.mode,
                 metrics=item.metrics,
@@ -382,6 +390,8 @@ class NXPerformanceEstimatorPerformanceMetrics:
 
     def _build_performance_observations(self) -> list[PerformanceObservations]:
         """Project parsed NX statistics and provenance into performance scopes."""
+        if self.model_performance_stats is None:
+            return [PerformanceObservations(warnings=list(self.warnings or []))]
         metrics = self._build_model_metrics()
         entities: list[schema.Entity] = []
         breakdowns: list[schema.Breakdown] = []
@@ -821,13 +831,9 @@ class NXPerformanceEstimatorPerformanceEstimator(
         perf_db_parser = None
         advice: list[NXAdviceRecord] = []
         segment_databases: list[NXSegmentPerformanceDatabase] = []
+        has_ee_placement = False
         for gcpe_segment in gcpe_segments:
-            self._add_segment_advice(advice, gcpe_segment)
             output = self.collection.outputs[gcpe_segment.path]
-            perf_db_parser = NXPerformanceDatabaseParser(
-                db_path=Path(output.performance_database)
-            )
-            performance_db = perf_db_parser.parse_performance_database()
             debug_names = getattr(gcpe_segment, "debug_names", None)
             debug_db = NXDebugDatabaseParser(
                 Path(output.debug_database),
@@ -837,6 +843,14 @@ class NXPerformanceEstimatorPerformanceEstimator(
                     else None
                 ),
             ).parse_debug_database()
+            has_ee_placement |= bool(debug_db.get("shader_op_id_to_api_labels"))
+            if not debug_db.get("tosa_op_id_to_api_labels"):
+                continue
+            self._add_segment_advice(advice, gcpe_segment)
+            perf_db_parser = NXPerformanceDatabaseParser(
+                db_path=Path(output.performance_database)
+            )
+            performance_db = perf_db_parser.parse_performance_database()
             segment_databases.append(
                 NXSegmentPerformanceDatabase(
                     segment_index=gcpe_segment.segment_index,
@@ -860,13 +874,42 @@ class NXPerformanceEstimatorPerformanceEstimator(
                 )
             )
 
+        warnings = _skipped_compute_segments_warnings(skipped_compute_segments or [])
+        if not segment_databases:
+            return NXPerformanceEstimatorPerformanceMetrics(
+                backend_config=self.backend_config,
+                performance_db_parser=None,
+                chain_performance_metrics={},
+                cascade_performance_metrics={},
+                model_performance_stats=None,
+                status=schema.ResultStatus.SKIPPED,
+                warnings=[
+                    "No operators were reported as placed on NX. Performance analysis "
+                    "was skipped; EE performance cannot be estimated.",
+                    *warnings,
+                ],
+            )
+        if has_ee_placement:
+            warnings.append(
+                "Not all operators are placed on NX. These estimates cover only "
+                "NX execution; EE execution is excluded. They do not represent "
+                "whole-model latency or throughput."
+            )
+        elif len(segment_databases) < len(gcpe_segments):
+            warnings.append(
+                "Some graph segments have no reported NX placement and are excluded "
+                "from performance estimates. These are not whole-model estimates."
+            )
+
         metrics = build_performance_metrics_from_segment_databases(
             backend_config=self.backend_config,
             segment_databases=segment_databases,
             performance_db_parser=perf_db_parser,
-            warnings=_skipped_compute_segments_warnings(skipped_compute_segments or []),
+            warnings=warnings,
         )
         metrics.advice = advice
+        if warnings:
+            metrics.status = schema.ResultStatus.PARTIAL
         self.json_dump(
             metrics.chain_performance_metrics,
             self.output_dir / "nx_performance_statistics.json",

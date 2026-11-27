@@ -22,6 +22,11 @@ The compatibility header counts NX-only and mixed NX/EE operators as compatible;
 EE-only operators are not NX-compatible. Known source operators are counted once.
 Without source identity, counts refer to assessed records after conversion.
 
+NX performance estimates cover accelerator execution only. EE execution makes
+results `partial`; with no NX placement, results are `skipped` and contain no
+performance metrics. Findings explain the excluded work. GCPE still runs to
+establish placement before MLIA can make this decision.
+
 ## Standardized result shape
 
 Metrics are objects in a list rather than a name-to-value mapping. Detailed
