@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from dataclasses import dataclass, replace
 from functools import singledispatchmethod
 from pathlib import Path
@@ -86,6 +87,7 @@ def _collect_tosa_compiler_records(
     placement: str,
     segment_index: int,
     location_to_ops: dict[str, int],
+    observations: list[tuple[int | None, str, str | None]] | None = None,
 ) -> None:
     """Index records by source ID while retaining all unattributed records."""
     for compiled_id, labels in op_ids.items():
@@ -93,14 +95,15 @@ def _collect_tosa_compiler_records(
         op_type = "/".join(dict.fromkeys(value for value in op_types if value)) or None
         if not any(label.strip() for label in labels):
             # Retain placement evidence without provenance.
-            unattributed_records.append(
-                _CompilerRecord(
-                    record_key=f"segment_{segment_index}_{placement}_{compiled_id}_0",
-                    label="unknown",
-                    placement=placement,
-                    op_type=op_type,
-                )
+            record = _CompilerRecord(
+                record_key=f"segment_{segment_index}_{placement}_{compiled_id}_0",
+                label="unknown",
+                placement=placement,
+                op_type=op_type,
             )
+            unattributed_records.append(record)
+            if observations is not None:
+                observations.append((None, placement, op_type))
             continue
         for index, label in enumerate(labels):
             if not label.strip():
@@ -119,6 +122,8 @@ def _collect_tosa_compiler_records(
                 placement=placement,
                 op_type=op_type,
             )
+            if observations is not None:
+                observations.append((source_op_id, placement, op_type))
             if source_op_id is None:
                 unattributed_records.append(record)
             else:
@@ -164,6 +169,11 @@ class NXModelCompatibilityInfo:
         self._structural_source_operator_ids: list[str] = []
         self._structural_source_operator_names: dict[str, str] = {}
         self._structural_source_operator_display_labels: dict[str, str] = {}
+        self._placement_observations: list[str] | None = None
+
+    def set_placement_observations(self, placements: list[str]) -> None:
+        """Retain compiler placements before source operators are coalesced."""
+        self._placement_observations = placements
 
     def add_structural_source_operators(
         self,
@@ -255,6 +265,46 @@ class NXModelCompatibilityInfo:
             value=nx_operator_count / len(records) * 100,
             unit=schema.UNIT_PERCENT,
         )
+
+    def _placement_summary(self, records: list[NXOperatorCompatibilityInfo]) -> str:
+        """Describe the same assessed records used by the exclusive-NX percentage."""
+        counts = Counter(record.placement for record in records)
+        total = len(records)
+        nx_count = counts["NX"]
+        percentage = f"{100 * nx_count / total:.1f}".rstrip("0").rstrip(".")
+        if 0 < nx_count < total:
+            if percentage == "100":
+                percentage = "<100"
+            elif percentage == "0":
+                percentage = "<0.1"
+        incompatible = total - sum(counts[key] for key in ("NX", "EE", "NX/EE"))
+        return (
+            f"Exclusive NX placement: {nx_count} of {total} assessed operator "
+            f"records ({percentage}%). Other records: EE only {counts['EE']}, "
+            f"mixed NX/EE {counts['NX/EE']}, incompatible {incompatible}."
+        )
+
+    def _placement_counts(
+        self,
+        records: list[NXOperatorCompatibilityInfo],
+    ) -> dict[str, int]:
+        """Count observed compiler records by their compatibility placement."""
+        placements = self._placement_observations
+        if placements is None:
+            placements = [
+                (
+                    record.placement or "NX"
+                    if record.compat_level in ("TOSA", "Shader", "TOSA/Shader")
+                    else "not_compatible"
+                )
+                for record in records
+            ]
+        if not placements:
+            return {}
+        counts = dict.fromkeys(("NX", "EE", "NX/EE", "not_compatible"), 0)
+        for placement in placements:
+            counts[placement] += 1
+        return counts
 
     def to_standardized_output(
         self,
@@ -353,13 +403,21 @@ class NXModelCompatibilityInfo:
         checks: list[schema.Check] = []
         provenance_builder = NXProvenanceEntityBuilder()
         converted_operator_entities: list[schema.Entity] = []
+        converted_ids_by_source: dict[str, list[str]] = {}
         record_items = sorted(self.layer_map.items())
         records = [record for _, record in record_items]
+        records_by_source: dict[str, list[NXOperatorCompatibilityInfo]] = {}
+        for record in records:
+            if record.source_operator_id is not None:
+                records_by_source.setdefault(record.source_operator_id, []).append(
+                    record
+                )
 
+        operator_support: dict[str, bool] = {}
         for idx, (record_key, record) in enumerate(record_items):
             if record.compat_level in ("TOSA", "Shader", "TOSA/Shader"):
                 placement = record.placement or schema.PlacementType.NX.value
-                supported = True
+                supported = placement in ("NX", "NX/EE")
             else:
                 placement = schema.PlacementType.CPU.value
                 supported = False
@@ -380,10 +438,29 @@ class NXModelCompatibilityInfo:
             entity_id = None
             if source_operator_attribution_available:
                 if record.source_operator_id is not None:
+                    source_records = records_by_source[record.source_operator_id]
+                    source_placements = {item.placement for item in source_records}
+                    source_placement = (
+                        "NX/EE"
+                        if "NX/EE" in source_placements
+                        or {"NX", "EE"} <= source_placements
+                        else placement
+                    )
+                    supported = source_placement in ("NX", "NX/EE")
+                    if source_placement == "NX/EE":
+                        entity_attrs["compat_level"] = "TOSA/Shader"
+                    source_types = dict.fromkeys(
+                        op_type
+                        for item in source_records
+                        for op_type in (item.type or "").split("/")
+                        if op_type
+                    )
+                    if source_types:
+                        entity_attrs["op_type"] = "/".join(source_types)
                     entity_id = provenance_builder.add_source_operator(
                         record.source_operator_id,
                         name=entity_name,
-                        placement=placement,
+                        placement=source_placement,
                         attributes=entity_attrs,
                         nn_module_stacks=record.nn_module_stacks or [],
                         code_stacks=record.code_stacks or [],
@@ -394,6 +471,8 @@ class NXModelCompatibilityInfo:
                         f"{schema.ENTITY_KIND_SOURCE_OPERATOR}/"
                     )
                     entity_attrs["converted_tosa_operator_id"] = converted_id
+                    if len(records_by_source[record.source_operator_id]) > 1:
+                        converted_id = f"{converted_id}/{record_key}"
                 else:
                     # Keep unattributed identities stable and separate from TOSA IDs.
                     converted_id = f"unattributed/{record_key}"
@@ -407,7 +486,12 @@ class NXModelCompatibilityInfo:
                         attributes=entity_attrs,
                     )
                 )
+                if record.source_operator_id is not None:
+                    converted_ids_by_source.setdefault(
+                        record.source_operator_id, []
+                    ).append(entity_id)
 
+            operator_support[entity_id or f"record/{idx}"] = supported
             status = schema.CheckStatus.PASS if supported else schema.CheckStatus.FAIL
             # The estimator debug database supplies placement, not per-operator
             # rejection diagnostics. Do not infer reasons from NX/EE assignment
@@ -447,22 +531,32 @@ class NXModelCompatibilityInfo:
         nx_entity_ids = {
             entity.id
             for entity in entities
-            if entity.placement == schema.PlacementType.NX.value
+            if entity.placement in (schema.PlacementType.NX.value, "NX/EE")
         }
         source_prefix = f"{schema.ENTITY_KIND_SOURCE_OPERATOR}/"
         output_advice: list[schema.Advice] = []
+        counts = self._placement_counts(records)
+        if records:
+            output_advice.append(
+                schema.Advice(
+                    id="advice/nx_placement_summary",
+                    category=schema.AdviceCategory.COMPATIBILITY,
+                    severity=schema.AdviceSeverity.INFO,
+                    message=self._placement_summary(records),
+                )
+            )
         for record in self.advice:
             entity_id = record.entity_id
             if entity_id is None:
                 continue
-            if not source_operator_attribution_available and entity_id.startswith(
-                source_prefix
-            ):
-                entity_id = (
-                    f"{_CONVERTED_OPERATOR_ENTITY_KIND}/"
-                    f"{entity_id.removeprefix(source_prefix)}"
-                )
-            if entity_id not in nx_entity_ids:
+            affected_ids = (
+                converted_ids_by_source.get(entity_id, [])
+                if not source_operator_attribution_available
+                and entity_id.startswith(source_prefix)
+                else [entity_id]
+            )
+            affected_ids = [item for item in affected_ids if item in nx_entity_ids]
+            if not affected_ids:
                 continue
             output_advice.append(
                 schema.Advice(
@@ -470,31 +564,57 @@ class NXModelCompatibilityInfo:
                     category=schema.AdviceCategory(record.category),
                     severity=schema.AdviceSeverity(record.severity),
                     message=record.message,
-                    affected_entity_ids=[entity_id],
+                    affected_entity_ids=affected_ids,
                 )
             )
         entity_kinds = provenance_builder.entity_kind_declarations()
         if converted_operator_entities:
             entity_kinds.append(schema.EntityKind(id=_CONVERTED_OPERATOR_ENTITY_KIND))
 
-        # Determine overall result status
-        if not records or all(
-            r.compat_level in ("TOSA", "Shader", "TOSA/Shader") for r in records
-        ):
-            result_status = schema.ResultStatus.OK
-        elif any(r.compat_level in ("TOSA", "Shader", "TOSA/Shader") for r in records):
-            result_status = schema.ResultStatus.PARTIAL
+        supported_count = sum(operator_support.values())
+        total_count = len(operator_support)
+        if not records:
+            result_status = schema.ResultStatus.SKIPPED
+            status_summary = "Skipped with warnings"
+            warnings = [
+                *(warnings or []),
+                "No operator placement information is available.",
+            ]
         else:
-            result_status = schema.ResultStatus.INCOMPATIBLE
+            result_status = (
+                schema.ResultStatus.OK
+                if supported_count == total_count
+                else schema.ResultStatus.PARTIAL
+                if supported_count
+                else schema.ResultStatus.INCOMPATIBLE
+            )
+            label = {
+                schema.ResultStatus.OK: "Compatible",
+                schema.ResultStatus.PARTIAL: "Partially compatible",
+                schema.ResultStatus.INCOMPATIBLE: "Not compatible",
+            }[result_status]
+            status_summary = f"{label} — {supported_count}/{total_count} operators"
 
         # Create result
         result = schema.Result(
             kind=schema.ResultKind.COMPATIBILITY,
             status=result_status,
+            status_summary=status_summary,
             producer=estimator_backend.id,
             warnings=list(warnings or []),
             errors=[],
-            metrics=[self._build_accelerator_operator_percentage_metric(records)],
+            metrics=[
+                self._build_accelerator_operator_percentage_metric(records),
+                *[
+                    schema.Metric(
+                        name="operator_placement_count",
+                        value=count,
+                        unit="operators",
+                        qualifiers={"nx_placement": placement},
+                    )
+                    for placement, count in counts.items()
+                ],
+            ],
             checks=checks,
             entities=entities,
             entity_kinds=entity_kinds,
@@ -700,7 +820,7 @@ class NXCompatibilityChecker:
                     else None
                 )
                 comp_info.add_estimator_placement(
-                    f"segment_{segment.segment_index}_op_id_{op_id}_{idx}",
+                    f"segment_{segment.segment_index}_op_id_{op_id}_{placement}_{idx}",
                     provenance.display_label,
                     placement,
                     op_type=db_op_type,
@@ -744,6 +864,7 @@ class NXCompatibilityChecker:
 
         compiler_records: dict[int, _CompilerRecord] = {}
         unattributed_records: list[_CompilerRecord] = []
+        observations: list[tuple[int | None, str, str | None]] = []
 
         for segment in segments:
             self._add_segment_advice(compat_info, segment, location_to_ops)
@@ -762,7 +883,22 @@ class NXCompatibilityChecker:
                     placement=placement,
                     segment_index=segment.segment_index,
                     location_to_ops=location_to_ops,
+                    observations=observations,
                 )
+
+        counted_placements: list[str] = []
+        for source_op_id, placement, op_type in observations:
+            if source_op_id is not None:
+                if schema.tosa_source_operator_id(source_op_id) not in source_names:
+                    continue
+            elif (
+                self._backend_config.skip_trivial_ops
+                and op_type
+                and all(item in _TRIVIAL_OPS for item in op_type.split("/"))
+            ):
+                continue
+            counted_placements.append(placement)
+        compat_info.set_placement_observations(counted_placements)
 
         for record in unattributed_records:
             if (

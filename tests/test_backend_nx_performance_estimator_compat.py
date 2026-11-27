@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import mlia.core.output_schema as schema
@@ -32,6 +33,7 @@ from mlia.backend.nx_performance_estimator.advice import NXAdviceRecord
 from mlia.backend.nx_performance_estimator.compat import (
     NXCompatibilityChecker,
     NXModelCompatibilityInfo,
+    NXOperatorCompatibilityInfo,
     TOSAModel,
     VGFModel,
     _collect_tosa_compiler_records,
@@ -118,16 +120,24 @@ def test_compatibility_advice_requires_nx_placement(
         source_operator_attribution_available=source_attribution,
     )
     validate_standardized_output(output)
-    advice = output["results"][0]["advice"]
-    assert [record["id"] for record in advice] == ["advice/0"]
-    expected_id = "source_operator/0" if source_attribution else "converted_operator/0"
-    assert advice[0]["affected_entity_ids"] == [expected_id]
+    advice = _targeted_advice(output["results"][0])
+    assert [record["id"] for record in advice] == ["advice/0", "advice/2"]
+    prefix = "source_operator" if source_attribution else "converted_operator"
+    assert [record["affected_entity_ids"] for record in advice] == [
+        [f"{prefix}/0"],
+        [f"{prefix}/2"],
+    ]
 
 
 def _model_file(tmp_path: Path) -> Path:
     model_path = tmp_path / "model.tosamlir"
     model_path.write_bytes(b"test model content")
     return model_path
+
+
+def _targeted_advice(result: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return advice associated with specific source or converted entities."""
+    return [item for item in result["advice"] if item.get("affected_entity_ids")]
 
 
 def _result_metrics(output: dict) -> dict[str, dict]:
@@ -149,7 +159,7 @@ def advice_mock(monkeypatch: pytest.MonkeyPatch) -> Mock:
     ("placements", "expected_percentage", "expected_status"),
     [
         pytest.param(("NX", "NX"), 100.0, "ok", id="fully-compatible"),
-        pytest.param(("NX", "EE"), 50.0, "ok", id="partially-nx-compatible"),
+        pytest.param(("NX", "EE"), 50.0, "partial", id="partially-nx-compatible"),
         pytest.param(("NX", None), 100.0, "ok", id="compiler-omitted-operation"),
     ],
 )
@@ -297,7 +307,6 @@ def test_tosa_compatibility_scenarios(
 
     result = output["results"][0]
     assert result["checks"]
-    assert all(check["status"] == "pass" for check in result["checks"])
     assert all(check["details"] == {"reasons": []} for check in result["checks"])
     assert [call.args[0] for call in advice_mock.call_args_list] == [
         tmp_path / f"split_{index}.vgf" for index in range(3)
@@ -308,7 +317,7 @@ def test_tosa_compatibility_scenarios(
         None,
     ]
     assert len({record.id for record in compatibility.advice}) == 3
-    assert [record["affected_entity_ids"] for record in result["advice"]] == [
+    assert [record["affected_entity_ids"] for record in _targeted_advice(result)] == [
         [schema.tosa_source_operator_id(index)]
         for index, placement in enumerate(placements)
         if placement == "NX"
@@ -332,7 +341,6 @@ def test_tosa_compatibility_scenarios(
         for i, placement in enumerate(placements)
         if placement is not None
     }
-    assert all(check["status"] == "pass" for check in result["checks"])
     metric = _result_metrics(output)[schema.METRIC_NAME_ACCELERATOR_OPERATOR_PERCENTAGE]
     assert metric["value"] == expected_percentage
     assert not result.get("warnings")
@@ -403,15 +411,79 @@ def test_compatibility_output_reports_nx_operator_percentage(tmp_path: Path) -> 
     assert [entity["id"] for entity in result["entities"]] == source_ids
     assert [entity["placement"] for entity in result["entities"]] == placements
     assert [check["entity_id"] for check in result["checks"]] == source_ids
-    assert all(check["status"] == "pass" for check in result["checks"])
-    assert result["status"] == "ok"
+    assert result["status"] == "partial"
+    validate_standardized_output(output)
+
+
+def test_compatibility_output_counts_observed_placements(tmp_path: Path) -> None:
+    """The placement summary includes mixed and unattributed compiler records."""
+    compatibility = NXModelCompatibilityInfo()
+    for placement in ("NX", "EE", "NX/EE"):
+        compatibility.add_estimator_placement(placement, placement, placement)
+    compatibility.layer_map["unsupported"] = NXOperatorCompatibilityInfo(
+        "unsupported", error="Not compatible"
+    )
+
+    output = compatibility.to_standardized_output(
+        _model_file(tmp_path), source_operator_attribution_available=False
+    )
+
+    counts = {
+        metric["qualifiers"]["nx_placement"]: metric["value"]
+        for metric in output["results"][0]["metrics"]
+        if metric["name"] == "operator_placement_count"
+    }
+    assert counts == {"NX": 1, "EE": 1, "NX/EE": 1, "not_compatible": 1}
+    assert output["results"][0]["status"] == "partial"
+    assert (
+        "Exclusive NX placement: 1 of 4 assessed operator records"
+        in (output["results"][0]["advice"][0]["message"])
+    )
+    validate_standardized_output(output)
+
+
+@pytest.mark.parametrize("source_attribution", [True, False])
+def test_shared_vgf_source_preserves_both_placements(
+    tmp_path: Path, source_attribution: bool
+) -> None:
+    """NX and EE records share one source without losing either count."""
+    source_id = schema.vgf_source_operator_id(0, 42)
+    compatibility = NXModelCompatibilityInfo()
+    for placement in ("NX", "EE"):
+        compatibility.add_estimator_placement(
+            f"segment_0_op_id_1_{placement}_0",
+            "shared",
+            placement,
+            op_type="Conv2D" if placement == "NX" else "ShaderOp",
+            source_operator_id=source_id,
+        )
+    output = compatibility.to_standardized_output(
+        _model_file(tmp_path),
+        source_operator_attribution_available=source_attribution,
+    )
+    result = output["results"][0]
+    counts = {
+        metric["qualifiers"]["nx_placement"]: metric["value"]
+        for metric in result["metrics"]
+        if metric["name"] == "operator_placement_count"
+    }
+    assert counts == {"NX": 1, "EE": 1, "NX/EE": 0, "not_compatible": 0}
+    if source_attribution:
+        assert result["status_summary"] == "Compatible — 1/1 operators"
+        assert {
+            (entity["id"], entity["placement"]) for entity in result["entities"]
+        } == {(source_id, "NX/EE")}
+        assert all(check["status"] == "pass" for check in result["checks"])
+    else:
+        assert result["status_summary"] == "Partially compatible — 1/2 operators"
+        assert {entity["placement"] for entity in result["entities"]} == {"NX", "EE"}
     validate_standardized_output(output)
 
 
 def test_compatibility_output_reports_zero_percentage_for_only_shader_records(
     tmp_path: Path,
 ) -> None:
-    """Shader-compatible records are successful but not accelerator-placed."""
+    """EE execution is not NX compatibility."""
     placement = "EE"
     compatibility = NXModelCompatibilityInfo()
     compatibility.add_estimator_placement(
@@ -435,7 +507,7 @@ def test_compatibility_output_reports_zero_percentage_for_only_shader_records(
         "value": 0.0,
         "unit": schema.UNIT_PERCENT,
     }
-    assert output["results"][0]["status"] == "ok"
+    assert output["results"][0]["status"] == "incompatible"
     assert all(
         entity["placement"] == placement for entity in output["results"][0]["entities"]
     )
@@ -587,7 +659,8 @@ def test_vgf_compatibility_uses_estimator_debug_database(
             },
             "tosa_op_id_to_tosa_op": {"1": ["Add"]},
             "shader_op_id_to_api_labels": {
-                "2": ["fp_add0", "", "fp_add1"],
+                # Compiler IDs are local to each placement table.
+                "1": ["fp_add0", "", "fp_add1"],
             },
         },
     )
@@ -613,21 +686,32 @@ def test_vgf_compatibility_uses_estimator_debug_database(
         vgf_path,
         backend_config={"ml-sdk-model-converter": {}, "nx-performance-estimator": {}},
     )
-    assert output["results"][0].get("advice", []) == []
+    assert _targeted_advice(output["results"][0]) == []
     assert [backend["id"] for backend in output["backends"]] == [
         "nx-performance-estimator"
     ]
     assert output["results"][0]["producer"] == "nx-performance-estimator"
     validate_standardized_output(output)
-    assert [
+    assert {
         (record.display_label, record.compat_level, record.placement, record.type)
         for record in compatibility.get_records()
-    ] == [
+    } == {
         ("add0", "TOSA", "NX", "Add"),
         ("add1", "TOSA", "NX", "Add"),
         ("fp_add0", "Shader", "EE", ""),
         ("fp_add1", "Shader", "EE", ""),
-    ]
+    }
+    placement_counts = {
+        metric["qualifiers"]["nx_placement"]: metric["value"]
+        for metric in output["results"][0]["metrics"]
+        if metric["name"] == "operator_placement_count"
+    }
+    assert placement_counts == {
+        "NX": 2,
+        "EE": 2,
+        "NX/EE": 0,
+        "not_compatible": 0,
+    }
 
 
 def test_tosa_compatibility_skips_trivial_records(
@@ -691,6 +775,12 @@ def test_tosa_compatibility_skips_trivial_records(
     assert len(output["results"][0]["entities"]) == 3
     metric = _result_metrics(output)[schema.METRIC_NAME_ACCELERATOR_OPERATOR_PERCENTAGE]
     assert metric["value"] == pytest.approx(200 / 3)
+    counts = {
+        item["qualifiers"]["nx_placement"]: item["value"]
+        for item in output["results"][0]["metrics"]
+        if item["name"] == "operator_placement_count"
+    }
+    assert counts == {"NX": 2, "EE": 1, "NX/EE": 0, "not_compatible": 0}
     validate_standardized_output(output)
 
 
@@ -811,7 +901,7 @@ def test_compiler_record_without_labels_preserves_unattributed_placement(
     assert metric["value"] == 50.0
     checks = output["results"][0]["checks"]
     assert len(checks) == 2
-    assert all(check["status"] == "pass" for check in checks)
+    assert sorted(check["status"] for check in checks) == ["fail", "pass"]
     if suffix == ".tosamlir":
         assert {check.get("entity_id") for check in checks} == {
             schema.tosa_source_operator_id(0),
@@ -906,6 +996,7 @@ def test_tosa_compatibility_reports_merged_compiler_types(
                     if compiler_types_available
                     else {}
                 ),
+                "shader_op_id_to_api_labels": {"8": ["average_pool_0"]},
             }
         ),
     )
@@ -923,6 +1014,13 @@ def test_tosa_compatibility_reports_merged_compiler_types(
     assert entity["name"] == expected_type
     assert entity["attributes"]["op_type"] == expected_type
     assert entity["attributes"]["display_label"] == "average_pool"
+    assert entity["placement"] == "NX/EE"
+    counts = {
+        metric["qualifiers"]["nx_placement"]: metric["value"]
+        for metric in result["metrics"]
+        if metric["name"] == "operator_placement_count"
+    }
+    assert counts == {"NX": 2, "EE": 1, "NX/EE": 0, "not_compatible": 0}
 
 
 @pytest.mark.parametrize("spirv_ids", [["60"], ["60", "62"]])
@@ -1192,13 +1290,13 @@ def test_vgf_compatibility_preserves_segment_scoped_source_ids(
         tmp_path / "left.vgf",
         tmp_path / "right.vgf",
     ]
-    assert {record["id"] for record in output["results"][0]["advice"]} == {
+    assert {record["id"] for record in _targeted_advice(output["results"][0])} == {
         "advice/segment_1/spirv_10",
         "advice/segment_3/spirv_20",
     }
     assert {
         entity_id
-        for record in output["results"][0]["advice"]
+        for record in _targeted_advice(output["results"][0])
         for entity_id in record["affected_entity_ids"]
     } == source_ids
     assert {
@@ -1214,3 +1312,36 @@ def test_missing_collected_debug_database_is_an_error(tmp_path: Path) -> None:
     checker = NXCompatibilityChecker(tmp_path, collection=_collection(model, [segment]))
     with pytest.raises(FileNotFoundError):
         checker.check_compatibility(VGFModel(model))
+
+
+@pytest.mark.parametrize(
+    "placements, expected_status, summary, checks",
+    [
+        (["NX"], "ok", "Compatible — 1/1 operators", ["pass"]),
+        (["EE"], "incompatible", "Not compatible — 0/1 operators", ["fail"]),
+        (["NX/EE"], "ok", "Compatible — 1/1 operators", ["pass"]),
+        (
+            ["NX", "EE"],
+            "partial",
+            "Partially compatible — 1/2 operators",
+            ["pass", "fail"],
+        ),
+    ],
+)
+def test_nx_compatibility_header_counts_nx_placement(
+    tmp_path: Path,
+    placements: list[str],
+    expected_status: str,
+    summary: str,
+    checks: list[str],
+) -> None:
+    """EE-only execution does not establish accelerator compatibility."""
+    info = NXModelCompatibilityInfo()
+    for index, placement in enumerate(placements):
+        info.add_estimator_placement(str(index), str(index), placement)
+    output = info.to_standardized_output(_model_file(tmp_path))
+    validate_standardized_output(output)
+    result = output["results"][0]
+    assert result["status"] == expected_status
+    assert result["status_summary"] == summary
+    assert [check["status"] for check in result["checks"]] == checks

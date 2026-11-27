@@ -18,6 +18,10 @@ Both modes use the same metric, breakdown, entity, and provenance structure.
 Conversion and estimator artifacts may also be written to the run output
 directory for diagnostics.
 
+The compatibility header counts NX-only and mixed NX/EE operators as compatible;
+EE-only operators are not NX-compatible. Known source operators are counted once.
+Without source identity, counts refer to assessed records after conversion.
+
 ## Standardized result shape
 
 Metrics are objects in a list rather than a name-to-value mapping. Detailed
@@ -109,7 +113,7 @@ contains an unavailable entry with a reason.
 | `dram_read_bytes` | bytes | Estimated data traffic read from DRAM. |
 | `dram_write_bytes` | bytes | Estimated data traffic written to DRAM. |
 | `dram_footprint` | bytes | Estimated DRAM storage required by the network. |
-| `accelerator_operator_percentage` | % | Percentage of model operators placed on the accelerator, when placement data is available. |
+| `accelerator_operator_percentage` | % | Percentage of assessed compatibility records placed exclusively on NX; mixed NX/EE records are excluded. |
 | `cpu_utilization` | % | CPU utilization, when the backend provides it. |
 | `model_weight_memory` | bytes | Standardized model-weight memory metric. The NX estimator currently reports it as unavailable. |
 | `peak_activation_memory` | bytes | Highest activation-memory usage during one inference, when the backend provides it. |
@@ -122,6 +126,12 @@ When the backend does not provide a model-level value, the metric is represented
 as unavailable with a reason rather than with a fabricated number. Measured
 captures therefore leave fields such as compiled size and inference time
 unavailable when the capture does not contain them.
+
+Detailed metrics use different counting rules: `operator_placement_count` counts
+raw compiler observations by `nx_placement` (`NX`, `EE`, `NX/EE`, or
+`not_compatible`). The placement advice and `accelerator_operator_percentage`
+count assessed records placed **exclusively on NX**, excluding mixed placement.
+These figures can therefore differ from the header's operator count.
 
 ## Layer breakdown metrics
 
@@ -300,10 +310,9 @@ its weight shape.
 
 ## Terminal compatibility reasons
 
-NX compatibility uses the shared entity-linked check structure. Current
-estimator debug databases report NX, EE or NX/EE placement, not per-operator
-rejection diagnostics. Checks for those reported placements pass and have an
-empty `details.reasons` list:
+Compatibility checks pass for NX and mixed NX/EE placement and fail for EE-only
+placement. The estimator reports placement without per-operator rejection
+diagnostics, so `details.reasons` is empty:
 
 ```json
 {
