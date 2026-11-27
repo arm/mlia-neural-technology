@@ -7,7 +7,7 @@ dynamic = ["version", "readme"]
 description = "ML Inference Advisor NX Plugin"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "mlia>=0.13.2.dev12,<0.14"
+    "mlia>=0.14.0,<0.15.0"
 ]
 keywords = ["ml", "arm", "nx", "neural-technology"]
 authors = [{name = "Arm Ltd", email = "mlia@arm.com"}]
@@ -44,7 +44,7 @@ tosa_flatbuffers = "mlia.backend.tosa_flatbuffers.plugin:TosaFlatBuffersPlugin"
 
 [build-system]
 requires = [
-    "mlia>=0.13.2.dev12,<0.14",
+    "mlia>=0.14.0,<0.15.0",
     "cmake==4.4.3",
     "hatchling==1.32.4",
     "pybind11==3.1.0",
