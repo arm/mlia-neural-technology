@@ -29,6 +29,7 @@ classifiers = [
 
 [project.optional-dependencies]
 executorch = ["mlia-converters-pytorch>=0.1.6.dev4"]
+torch = ["torch==2.14.0+cpu"]
 
 [project.urls]
 Homepage = "https://github.com/arm/mlia-neural-technology.git"
