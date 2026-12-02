@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [build-system]
-requires = ["hatchling", "uv-dynamic-versioning", "mlia>=0.14.0,<0.15.0"]
+requires = ["hatchling", "uv-dynamic-versioning", "mlia>=0.14.2.dev1,<0.15.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -40,6 +40,16 @@ label = "NX runtime"
 python = "3.12"
 architectures = ["x86_64"]
 license = "mlia_runtime_assets/resources/licenses/GCPE-LICENSE.txt"
+
+[[tool.mlia.runtime.components]]
+name = "Neural Technology Performance Estimator"
+version = "2026-lts-r56.2"
+
+[[tool.mlia.runtime.components]]
+name = "ai-ml-sdk-model-converter"
+
+[[tool.mlia.runtime.components]]
+name = "tosa-tools"
 
 [tool.mlia.runtime.operations."nx/execute"]
 label = "NX Performance Estimator"
