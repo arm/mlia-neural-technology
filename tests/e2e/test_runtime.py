@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright 2026, Arm Limited and/or its affiliates.
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise first-use CLI execution from installed wheels in a clean frontend."""
+"""Exercise installed runtime packages with real models in a clean frontend."""
 
-import argparse
 import json
 import subprocess
 import sys
@@ -18,12 +17,8 @@ def inventory() -> dict[str, str]:
     }
 
 
-def main() -> None:
-    """Provision the default NX runtime through the same CLI path users take."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
+def test_runtime(model: Path, tmp_path: Path) -> None:
+    """Run the installed worker and verify frontend dependency isolation."""
     before = inventory()
     forbidden = {
         "torch",
@@ -38,13 +33,13 @@ def main() -> None:
         "check",
         "-t",
         "neural-technology",
-        str(args.model),
+        str(model),
         "--performance",
         "--json",
         "--noninteractive",
         "--i-agree-to-the-contained-eula",
         "--output-dir",
-        str(args.output),
+        str(tmp_path),
     ]
     completed = subprocess.run(command, check=True, capture_output=True, text=True)
     result = json.loads(completed.stdout)
@@ -52,10 +47,4 @@ def main() -> None:
         item["status"] == "ok" for item in result["results"]
     )
     assert inventory() == before, "Runtime execution changed frontend dependencies"
-    args.output.mkdir(parents=True, exist_ok=True)
-    (args.output / "frontend-isolation.json").write_text(json.dumps(before, indent=2))
-    print("Fresh frontend CLI execution and dependency isolation passed")
-
-
-if __name__ == "__main__":
-    main()
+    (tmp_path / "frontend-isolation.json").write_text(json.dumps(before, indent=2))

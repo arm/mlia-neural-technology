@@ -178,10 +178,10 @@ jobs:
           frontend="$RUNNER_TEMP/mlia-frontend-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           export MLIA_RUNTIME_HOME="$RUNNER_TEMP/mlia-runtimes-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           uv venv --python 3.12 "$frontend"
-          uv pip install --python "$frontend/bin/python" dist/*.whl
-          "$frontend/bin/python" tests/e2e/check_runtime_isolation.py \
+          uv pip install --python "$frontend/bin/python" dist/*.whl pytest
+          "$frontend/bin/python" -m pytest -c tests/e2e/pytest.ini tests/e2e \
             --model tests/test_resources/nx/test_model_int8.vgf \
-            --output runtime-smoke
+            --basetemp=runtime-smoke
       - uses: actions/upload-artifact@v4
         if: always()
         with:

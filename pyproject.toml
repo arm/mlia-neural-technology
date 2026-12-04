@@ -145,6 +145,7 @@ markers = [
     "slow: marks tests that require heavyweight runtime dependencies or backend artifacts"
 ]
 addopts = [
+    "--ignore=tests/e2e",
     "--cov=src/mlia/backend/ml_sdk_model_converter",
     "--cov=src/mlia/backend/nx_performance_estimator",
     "--cov=src/mlia/backend/neural_technology_profiling_data",
