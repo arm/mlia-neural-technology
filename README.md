@@ -41,6 +41,7 @@ The package is distributed as `mlia-neural-technology` and contributes:
 - [Documentation](#documentation)
 - [Releases](#releases)
 - [License](#license)
+- [Wheel SBOM](#wheel-sbom)
 - [Trademarks and copyrights](#trademarks-and-copyrights)
 
 ## Overview
@@ -308,6 +309,13 @@ For all Arm development tools licensed under the terms of the End User License
 Agreement for Software Development Tools (“Arm Tools”), your attention is drawn
 to the terms and conditions applicable to free-of-charge Arm Tools. Your use of
 any Arm Tools shall be limited as set out therein.
+
+## Wheel SBOM
+
+Each wheel includes a software bill of materials (SBOM) listing bundled software
+and third-party components. Open the `.whl` file as a ZIP archive to find the
+CycloneDX JSON document at
+`<distribution>.dist-info/sboms/mlia-neural-technology.cdx.json`.
 
 ## Trademarks and copyrights
 

@@ -14,6 +14,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
+from zipfile import ZipFile
 
 import pytest
 from mlia.core.errors import ConfigurationError
@@ -197,7 +198,7 @@ def test_frontend_wheel_bundles_runtimes_without_toolchain_dependencies() -> Non
     )
     build = pyproject["tool"]["hatch"]["build"]
     assert "src/mlia/_vendor/**" in build["targets"]["wheel"]["exclude"]
-    assert build["hooks"]["custom"]["path"] == "runtime/hatch_runtime.py"
+    assert build["hooks"]["custom"]["path"] == "hatch_build.py"
     assert all(
         dependency.startswith(("mlia>=", "mlia=="))
         for dependency in pyproject["project"]["dependencies"]
@@ -253,7 +254,7 @@ def test_build_vgfpy_configures_and_builds_pinned_source(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """The native helper should configure CMake and return its vgfpy output."""
+    """Build the native reader and describe its configured dependencies in the SBOM."""
     output_dir = tmp_path / hatch_build.VGF_BUILD_DIR / "_deps/vgf_library-build/src"
     output_dir.mkdir(parents=True)
     vgfpy = output_dir / (
@@ -291,6 +292,62 @@ def test_build_vgfpy_configures_and_builds_pinned_source(
             "Release",
         ],
     ]
+    (tmp_path / "CMakeLists.txt").write_text(
+        'set(VGF_LIBRARY_TAG "v0.10.0" CACHE STRING "")\n'
+        'set(FLATBUFFERS_TAG "v25.2.10" CACHE STRING "")\n'
+    )
+    (build_root / "CMakeCache.txt").write_text(
+        "VGF_LIBRARY_TAG:STRING=v0.9.0\nFLATBUFFERS_TAG:STRING=v24.3.25\n"
+    )
+    checksum = (
+        tmp_path / "src/mlia/_vendor/artifacts/nx-performance-estimator/.sha256.linux"
+    )
+    checksum.parent.mkdir(parents=True)
+    checksum.write_text("0 graph_compiler_performance_estimator_test.tar.gz\n")
+    runtime_project = tmp_path / "runtime/nx/pyproject.toml"
+    runtime_project.parent.mkdir(parents=True)
+    runtime_project.write_text(
+        "[[tool.mlia.runtime.components]]\n"
+        'name = "Neural Technology Performance Estimator"\n'
+        'version = "2026-lts-r56.2"\n'
+    )
+    wheel = tmp_path / "example-1.0-py3-none-any.whl"
+    with ZipFile(wheel, "w") as archive:
+        archive.writestr(
+            "example-1.0.dist-info/METADATA",
+            "Name: example\nVersion: 1.0\nLicense-Expression: MIT OR Apache-2.0\n",
+        )
+    monkeypatch.setattr(hatch_build, "distribution_version", lambda _: "3.1.0")
+    hook = SimpleNamespace(
+        root=str(tmp_path),
+        target_name="wheel",
+        metadata=SimpleNamespace(
+            version="1.0",
+            core=SimpleNamespace(
+                raw_name="test-provider",
+                name="test-provider",
+                description="",
+                license_expression="Apache-2.0",
+                urls={},
+            ),
+        ),
+    )
+    build_data: dict[str, Any] = {"force_include": {str(wheel): wheel.name}}
+    hatch_build._stage_package_sbom(hook, build_data)
+    try:
+        sbom = json.loads(Path(build_data["sbom_files"][0]).read_text())
+        versions = {item["name"]: item["version"] for item in sbom["components"]}
+        assert versions["ai-ml-sdk-vgf-library"] == "0.9.0"
+        assert versions["FlatBuffers"] == "24.3.25"
+        assert versions["graph-compiler-performance-estimator"] == "2026-lts-r56.2"
+        licenses = {item["name"]: item["licenses"] for item in sbom["components"]}
+        assert licenses["example"] == [{"expression": "MIT OR Apache-2.0"}]
+        assert licenses["FlatBuffers"] == [{"license": {"id": "Apache-2.0"}}]
+        assert licenses["graph-compiler-performance-estimator"] == [
+            {"license": {"name": "Arm GCPE EULA"}}
+        ]
+    finally:
+        hook._sbom_directory.cleanup()
 
 
 @pytest.mark.parametrize("target", ["wheel", "sdist"])

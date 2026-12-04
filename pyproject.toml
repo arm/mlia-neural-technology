@@ -45,6 +45,7 @@ tosa_flatbuffers = "mlia.backend.tosa_flatbuffers.plugin:TosaFlatBuffersPlugin"
 
 [build-system]
 requires = [
+    "cyclonedx-python-lib>=11,<12",
     "mlia>=0.14.2.dev1,<0.15.0",
     "cmake==4.4.3",
     "hatchling==1.32.4",
@@ -60,7 +61,7 @@ source = "uv-dynamic-versioning"
 path = "hatch_build.py"
 
 [tool.hatch.build.hooks.custom]
-path = "runtime/hatch_runtime.py"
+path = "hatch_build.py"
 
 [tool.hatch.build.targets.wheel]
 # Include implicit namespace packages under src/.
@@ -163,6 +164,7 @@ omit = ["*/worker.py"]
 [dependency-groups]
 worker = ["ai-ml-sdk-model-converter==0.10.0", "tosa-tools==2026.2.1"]
 test = [
+    "cyclonedx-python-lib>=11,<12",
     "hatchling==1.32.4",
     {include-group = "worker"},
     "pytest==9.1.1",
