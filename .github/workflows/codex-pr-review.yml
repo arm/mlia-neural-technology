@@ -5,13 +5,13 @@ name: Codex PR Review
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
 
 jobs:
   codex-review:
     if: >-
-      ${{ github.event.action != 'edited' ||
-      github.event.changes.base != null }}
+      ${{ !github.event.pull_request.draft &&
+      (github.event.action != 'edited' || github.event.changes.base != null) }}
     uses: Arm-Debug/github-workflow-wizardry/.github/workflows/codex-pr-review.yaml@999114fbd745a952b5d96203dd6441cc269247ca
     with:
       review_instructions: |
