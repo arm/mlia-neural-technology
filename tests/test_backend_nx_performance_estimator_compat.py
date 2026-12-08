@@ -129,6 +129,203 @@ def test_compatibility_advice_requires_nx_placement(
     ]
 
 
+@pytest.mark.parametrize("source_attribution", [True, False])
+def test_parallel_compatibility_advice_requires_complete_nx_region(
+    tmp_path: Path, source_attribution: bool
+) -> None:
+    """Resolve every region ID, then keep advice only for an all-NX region."""
+    compatibility = NXModelCompatibilityInfo()
+    for index, placement in enumerate(("NX", "NX", "EE")):
+        compatibility.add_estimator_placement(
+            str(index),
+            str(index),
+            placement,
+            source_operator_id=f"source_operator/{index}",
+        )
+    for name, ids in (
+        ("all_nx", ("source_operator/0", "source_operator/1")),
+        ("mixed", ("source_operator/0", "source_operator/2")),
+        ("missing", ("source_operator/0", "source_operator/missing")),
+    ):
+        compatibility.advice.append(
+            NXAdviceRecord(
+                f"advice/{name}",
+                "performance",
+                "info",
+                "Parallel advice",
+                affected_entity_ids=ids,
+            )
+        )
+
+    output = compatibility.to_standardized_output(
+        _model_file(tmp_path),
+        source_operator_attribution_available=source_attribution,
+    )
+    validate_standardized_output(output)
+    advice = _targeted_advice(output["results"][0])
+    prefix = "source_operator" if source_attribution else "converted_operator"
+    assert [(item["id"], item["affected_entity_ids"]) for item in advice] == [
+        ("advice/all_nx", [f"{prefix}/0", f"{prefix}/1"])
+    ]
+
+
+@pytest.mark.parametrize("source_attribution", [True, False])
+def test_parallel_compatibility_advice_links_structural_join(
+    tmp_path: Path, source_attribution: bool
+) -> None:
+    """Keep the unplaced CONCAT join linked without adding a support check."""
+    compatibility = NXModelCompatibilityInfo()
+    for index in (0, 1):
+        compatibility.add_estimator_placement(
+            str(index), "branch", "NX", source_operator_id=f"source_operator/{index}"
+        )
+    compatibility.add_structural_source_operators(
+        ["source_operator/join"],
+        source_operator_names={"source_operator/join": "Concat"},
+    )
+    compatibility.advice.append(
+        NXAdviceRecord(
+            "advice/parallel",
+            "performance",
+            "info",
+            "Parallel advice",
+            affected_entity_ids=(
+                "source_operator/0",
+                "source_operator/1",
+                "source_operator/join",
+            ),
+            structural_join_entity_id="source_operator/join",
+        )
+    )
+
+    output = compatibility.to_standardized_output(
+        _model_file(tmp_path),
+        source_operator_attribution_available=source_attribution,
+    )
+    validate_standardized_output(output)
+    result = output["results"][0]
+    prefix = "source_operator" if source_attribution else "converted_operator"
+    assert _targeted_advice(result)[0]["affected_entity_ids"] == [
+        f"{prefix}/0",
+        f"{prefix}/1",
+        f"{prefix}/join",
+    ]
+    assert not any(
+        check.get("entity_id") == f"{prefix}/join" for check in result["checks"]
+    )
+    compatibility.add_estimator_placement(
+        "2", "branch", "EE", source_operator_id="source_operator/1"
+    )
+    output = compatibility.to_standardized_output(
+        _model_file(tmp_path),
+        source_operator_attribution_available=source_attribution,
+    )
+    assert not any(
+        item["id"] == "advice/parallel"
+        for item in _targeted_advice(output["results"][0])
+    )
+
+
+def test_legacy_compatibility_advice_keeps_nx_converted_subset(
+    tmp_path: Path,
+) -> None:
+    """A single source link keeps its existing partial converted attribution."""
+    compatibility = NXModelCompatibilityInfo()
+    compatibility.add_estimator_placement(
+        "0", "0", "NX", source_operator_id="source_operator/shared"
+    )
+    compatibility.add_estimator_placement(
+        "1", "1", "EE", source_operator_id="source_operator/shared"
+    )
+    compatibility.advice.extend(
+        [
+            NXAdviceRecord(
+                "advice/legacy",
+                "performance",
+                "info",
+                "Legacy advice",
+                "source_operator/shared",
+            ),
+            NXAdviceRecord(
+                "advice/region",
+                "performance",
+                "info",
+                "Region advice",
+                affected_entity_ids=("source_operator/shared",),
+            ),
+        ]
+    )
+
+    output = compatibility.to_standardized_output(
+        _model_file(tmp_path), source_operator_attribution_available=False
+    )
+
+    assert [
+        (item["id"], item["affected_entity_ids"])
+        for item in _targeted_advice(output["results"][0])
+    ] == [("advice/legacy", ["converted_operator/shared/0"])]
+
+
+def test_parallel_compatibility_advice_maps_all_tosa_source_ids(
+    tmp_path: Path, advice_mock: Mock
+) -> None:
+    """Map each prepared VGF operation back to its converted TOSA source."""
+    vgf_path = tmp_path / "model.vgf"
+    segment = GCPEVGFSegment(
+        2,
+        "graph",
+        vgf_path,
+        SpirvDebugNameMap(spirv_id_to_debug_name={"1": "first", "2": "second"}),
+        [],
+    )
+    checker = NXCompatibilityChecker(
+        tmp_path, collection=_collection(vgf_path, [segment])
+    )
+
+    def gather(_path, advice, **_kwargs) -> None:
+        advice.append(
+            NXAdviceRecord(
+                "advice/segment_0/parallel_branches/1_3_2",
+                "performance",
+                "info",
+                "Parallel advice",
+                affected_entity_ids=(
+                    schema.vgf_source_operator_id(0, 1),
+                    schema.vgf_source_operator_id(0, 2),
+                ),
+                structural_join_entity_id=schema.vgf_source_operator_id(0, 2),
+            )
+        )
+        advice.append(
+            NXAdviceRecord(
+                "advice/segment_0/parallel_branches/1_4_2",
+                "performance",
+                "info",
+                "Unmapped region",
+                affected_entity_ids=(
+                    schema.vgf_source_operator_id(0, 1),
+                    schema.vgf_source_operator_id(0, 3),
+                ),
+            )
+        )
+
+    advice_mock.side_effect = gather
+    compatibility = NXModelCompatibilityInfo()
+    checker._add_segment_advice(
+        compatibility, segment, location_to_ops={"first": 0, "second": 1}
+    )
+
+    assert compatibility.advice[0].id == ("advice/segment_2/parallel_branches/1_3_2")
+    assert compatibility.advice[0].affected_entity_ids == (
+        schema.tosa_source_operator_id(0),
+        schema.tosa_source_operator_id(1),
+    )
+    assert compatibility.advice[0].structural_join_entity_id == (
+        schema.tosa_source_operator_id(1)
+    )
+    assert len(compatibility.advice) == 1
+
+
 def _model_file(tmp_path: Path) -> Path:
     model_path = tmp_path / "model.tosamlir"
     model_path.write_bytes(b"test model content")

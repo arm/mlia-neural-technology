@@ -75,6 +75,24 @@ constant operands. For each candidate direct parent, a backwards search from the
 other inputs determines whether an alternate path exists. A visited set bounds
 repeated exploration. Only known outputs larger than 128 KiB produce advice.
 
+Parallel-branch detection accepts a fork from any recorded TOSA result or graph
+input, while parsing only the supported branch paths and joins. This allows an
+unparsed producer such as pooling or reshape to feed matching branches. A TOSA
+fork is linked in the advice region for placement validation; a graph input is
+not a source operation and is not linked.
+
+Branch signatures resolve scalar floating-point attributes by width and exact
+encoded bits, so equal CLAMP limits match even when they use different result
+IDs. Unknown scalar values retain the ID fallback. Path traversal follows only
+supported data-input edges, while single-use validation counts every tensor
+operand reference from parsed and unparsed TOSA operations.
+The parser also marks repeated operand IDs within one operation, which the
+ordinary parent sets would collapse. A branch result with any additional use,
+including a CONV2D weight or bias or repeated CONCAT input, cannot form a
+single-use path. OpGraphSetOutputARM value IDs are tracked separately; exporting
+a branch result also rejects its path, while exporting the fork or join does not.
+Unparsed operations cannot extend a supported branch.
+
 ### Carry attribution in records and resolve it before serialization
 
 `NXAdviceRecord` carries ID, category, severity, message, and optional entity ID.
@@ -96,10 +114,29 @@ This avoids presenting a VGF ID that does not exist in the TOSA result.
 
 ### Filter using the finalized result entities
 
-Both serializers collect IDs whose placement is exactly NX and emit only advice
-linked to that set. Filtering at serialization uses final placement evidence and
-excludes EE, mixed NX/EE, unresolved, and missing entities. Advice is categorized
-as performance information even inside a compatibility result.
+Both serializers use final entity placement evidence. Performance source
+operators with no direct placement inherit placement through their parent
+performance groups and chains. Parallel-branch records explicitly identify their
+join. If all computational branch operations are exclusively NX placed, an
+existing structural join may remain linked even when the compiler gives it no
+placement. Other unplaced, EE, mixed NX/EE, and missing region entities prevent
+publication. For TFLite compatibility, a mapped structural TOSA join receives a
+result-local converted entity without a support check or a claim of original
+TFLite provenance. Advice remains categorized as performance information in
+compatibility results.
+
+Performance output retains NX chain entities, so it also resolves each segment's
+shader debug labels to source operator IDs. Any source ID with shader placement
+is ineligible for advice, including an otherwise unplaced structural join or an
+operation that also appears in an NX chain. Segment-scoped IDs keep placement
+evidence separate across graph segments. Unresolved shader labels are not
+assigned invented source IDs; unrelated NX advice remains eligible.
+
+An unplaced source operator may also have `nn_module` and `code_stack` parents.
+These describe provenance, so NX placement inference follows only retained
+`chain` and `performance_group` parents. At least one such parent must lead to
+NX, and every retained performance parent must resolve to NX. The shader veto
+still takes precedence over that inference.
 
 The target collector forwards backend advice instead of injecting a generic
 suggestion. This makes empty advice meaningful and avoids maintaining two

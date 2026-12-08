@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -19,8 +20,10 @@ from mlia.backend.nx_performance_estimator.performance import (
     NXModelPerformanceStats,
     NXPerformanceEstimatorPerformanceEstimator,
     NXPerformanceEstimatorPerformanceMetrics,
+    NXSegmentPerformanceDatabase,
     NXSegmentPerformanceEntities,
     _performance_group_entity_id,
+    build_performance_metrics_from_segment_databases,
 )
 from mlia.backend.nx_performance_estimator.results import NXCollectedData
 from mlia.backend.nx_performance_estimator.vgf import GCPEVGFSegment, GCPEVGFSegments
@@ -57,6 +60,341 @@ def _collection(model: Path, segments: list[GCPEVGFSegment]) -> NXCollectedData:
             for segment in segments
         },
     )
+
+
+def test_parallel_advice_requires_complete_nx_region() -> None:
+    """Report all branch operations only when every linked entity is NX placed."""
+    metrics = NXPerformanceEstimatorPerformanceMetrics(
+        backend_config=MagicMock(),
+        performance_db_parser=None,
+        chain_performance_metrics={},
+        cascade_performance_metrics={},
+        model_performance_stats=None,
+        advice=[
+            NXAdviceRecord(
+                "advice/parallel",
+                "performance",
+                "info",
+                "Parallel advice",
+                affected_entity_ids=("source_operator/a", "source_operator/b"),
+            ),
+            NXAdviceRecord(
+                "advice/single",
+                "performance",
+                "info",
+                "Single advice",
+                "source_operator/a",
+            ),
+        ],
+    )
+    nx_a = schema.Entity("source_operator/a", "source_operator", "A", "NX")
+    nx_b = schema.Entity("source_operator/b", "source_operator", "B", "NX")
+    ee_b = schema.Entity("source_operator/b", "source_operator", "B", "EE")
+
+    assert [
+        item.affected_entity_ids for item in metrics._build_result_advice([nx_a, nx_b])
+    ] == [
+        ["source_operator/a", "source_operator/b"],
+        ["source_operator/a"],
+    ]
+    assert [item.id for item in metrics._build_result_advice([nx_a, ee_b])] == [
+        "advice/single"
+    ]
+
+
+def test_parallel_advice_inherits_nx_placement_from_chain() -> None:
+    """Source operators under an NX chain are eligible for graph advice."""
+    metrics = NXPerformanceEstimatorPerformanceMetrics(
+        backend_config=MagicMock(),
+        performance_db_parser=None,
+        chain_performance_metrics={},
+        cascade_performance_metrics={},
+        model_performance_stats=None,
+        advice=[
+            NXAdviceRecord(
+                "advice/parallel",
+                "performance",
+                "info",
+                "Parallel advice",
+                affected_entity_ids=("source_operator/a", "source_operator/b"),
+            )
+        ],
+    )
+    entities = [
+        schema.Entity("chain/nx", "chain", "NX chain", "NX", child_ids=["group/nx"]),
+        schema.Entity(
+            "group/nx",
+            "performance_group",
+            "Group",
+            parent_ids=["chain/nx"],
+            child_ids=["source_operator/a", "source_operator/b"],
+        ),
+        schema.Entity(
+            "source_operator/a", "source_operator", "A", parent_ids=["group/nx"]
+        ),
+        schema.Entity(
+            "source_operator/b", "source_operator", "B", parent_ids=["group/nx"]
+        ),
+    ]
+
+    assert [item.id for item in metrics._build_result_advice(entities)] == [
+        "advice/parallel"
+    ]
+    entities.extend(
+        [
+            schema.Entity("nn_module/model", "nn_module", "Model"),
+            schema.Entity("code_stack/model", "code_stack", "model.py:1"),
+        ]
+    )
+    entities[2] = replace(
+        entities[2],
+        parent_ids=["group/nx", "nn_module/model", "code_stack/model"],
+    )
+    assert [item.id for item in metrics._build_result_advice(entities)] == [
+        "advice/parallel"
+    ]
+    entities[0] = replace(entities[0], placement="EE")
+    assert metrics._build_result_advice(entities) == []
+    entities[0] = replace(entities[0], placement="NX")
+    metrics.segment_entities = [
+        NXSegmentPerformanceEntities(
+            0, "graph", [], [], ee_source_operator_ids=["source_operator/a"]
+        )
+    ]
+    assert metrics._build_result_advice(entities) == []
+    metrics.segment_entities = []
+    entities[2] = replace(
+        entities[2], parent_ids=["nn_module/model", "code_stack/model"]
+    )
+    assert metrics._build_result_advice(entities) == []
+
+
+def test_parallel_advice_links_structural_join_only_with_nx_branches() -> None:
+    """A structural join may be linked when the whole compute region is NX."""
+    join_id = "source_operator/join"
+    metrics = NXPerformanceEstimatorPerformanceMetrics(
+        backend_config=MagicMock(),
+        performance_db_parser=None,
+        chain_performance_metrics={},
+        cascade_performance_metrics={},
+        model_performance_stats=None,
+        segment_entities=[
+            NXSegmentPerformanceEntities(
+                0, "graph", [], [], structural_source_operator_ids=[join_id]
+            )
+        ],
+        advice=[
+            NXAdviceRecord(
+                "advice/parallel",
+                "performance",
+                "info",
+                "Parallel advice",
+                affected_entity_ids=("source_operator/a", "source_operator/b", join_id),
+                structural_join_entity_id=join_id,
+            )
+        ],
+    )
+    entities = [
+        schema.Entity("chain/nx", "chain", "NX chain", "NX"),
+        schema.Entity(
+            "source_operator/a", "source_operator", "A", parent_ids=["chain/nx"]
+        ),
+        schema.Entity(
+            "source_operator/b", "source_operator", "B", parent_ids=["chain/nx"]
+        ),
+        schema.Entity(join_id, "source_operator", "Concat", parent_ids=["segment/0"]),
+        schema.Entity("segment/0", "segment", "Graph"),
+    ]
+
+    assert metrics._build_result_advice(entities)[0].affected_entity_ids == [
+        "source_operator/a",
+        "source_operator/b",
+        join_id,
+    ]
+    entities[0] = replace(entities[0], placement="EE")
+    assert metrics._build_result_advice(entities) == []
+    entities[0] = replace(entities[0], placement="NX")
+    metrics.segment_entities = []
+    assert metrics._build_result_advice(entities) == []
+
+
+@pytest.mark.parametrize(
+    "shader_segment, shader_label, expected_advice",
+    [
+        (None, None, True),
+        (0, "join", False),
+        (0, "branch-a", False),
+        (0, "fork", False),
+        (0, "unrelated", True),
+        (1, "branch-a", True),
+    ],
+)
+def test_parallel_advice_uses_segment_shader_placement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shader_segment: int | None,
+    shader_label: str | None,
+    expected_advice: bool,
+) -> None:
+    """Shader placement vetoes only advice linked to its segment-local source."""
+
+    class FakePerformanceStats:
+        def __init__(self, *args: object, segment_index: int, **kwargs: object) -> None:
+            self.segment_index = segment_index
+
+        def process_stats_per_chain(self) -> dict[str, NXOperatorPerformanceStats]:
+            return {
+                "1": NXOperatorPerformanceStats(
+                    op_id=["1"],
+                    op_cycles=1,
+                    total_cycles=1,
+                    memory={},
+                    utilization=[],
+                    operators=[
+                        {
+                            "source_operator_ids": [
+                                schema.vgf_source_operator_id(
+                                    self.segment_index, source_id
+                                )
+                            ],
+                            "operator_types": ["ADD"],
+                        }
+                        for source_id in (1, 2, 5)
+                    ],
+                )
+            }
+
+        def process_stats_per_cascade(self) -> dict[str, NXOperatorPerformanceStats]:
+            return {}
+
+    monkeypatch.setattr(
+        "mlia.backend.nx_performance_estimator.performance.NXPerformanceStats",
+        FakePerformanceStats,
+    )
+    stats = NXModelPerformanceStats(
+        compiled_size=1,
+        cache_cycles=0,
+        cache_read_bytes=0,
+        cache_write_bytes=0,
+        compute_cycles=1,
+        dram_cycles=0,
+        dram_read_bytes=0,
+        dram_write_bytes=0,
+        dram_footprint=0,
+        inference_time=1.0,
+        infs_per_sec=1.0,
+        total_cycles=1,
+    )
+    debug_names = SpirvDebugNameMap(
+        spirv_id_to_debug_name={
+            "1": "branch-a",
+            "2": "branch-b",
+            "3": "join",
+            "4": "unrelated",
+            "5": "fork",
+        },
+        debug_name_to_spirv_ids={
+            "branch-a": ["1"],
+            "branch-b": ["2"],
+            "join": ["3"],
+            "unrelated": ["4"],
+            "fork": ["5"],
+        },
+    )
+    segment_databases = [
+        NXSegmentPerformanceDatabase(
+            segment_index=index,
+            segment_name="graph",
+            debug_database={
+                "tosa_op_id_to_api_labels": {"1": ["branch-a", "branch-b"]},
+                "shader_op_id_to_api_labels": (
+                    {"2": [shader_label]}
+                    if shader_segment == index and shader_label is not None
+                    else {}
+                ),
+            },
+            performance_database={},
+            model_performance_stats=stats,
+            debug_names=debug_names,
+            structural_source_operator_ids=(
+                [schema.vgf_source_operator_id(0, 3)] if index == 0 else []
+            ),
+        )
+        for index in range(2 if shader_segment == 1 else 1)
+    ]
+    metrics = build_performance_metrics_from_segment_databases(
+        backend_config=NXPerformanceEstimatorConfig("default", "default"),
+        segment_databases=segment_databases,
+    )
+    affected_ids = tuple(
+        schema.vgf_source_operator_id(0, index) for index in (5, 1, 2, 3)
+    )
+    metrics.advice = [
+        NXAdviceRecord(
+            "advice/parallel",
+            "performance",
+            "info",
+            "Parallel advice",
+            affected_entity_ids=affected_ids,
+            structural_join_entity_id=affected_ids[-1],
+        )
+    ]
+    model = tmp_path / "model.vgf"
+    model.write_bytes(b"model")
+    output = metrics.to_standardized_output(model)
+    validate_standardized_output(output)
+    result = output["results"][0]
+    assert [item["id"] for item in result.get("advice", [])] == (
+        ["advice/parallel"] if expected_advice else []
+    )
+
+
+def test_parallel_advice_restores_performance_segment_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prepared VGF IDs in an affected region use the original segment index."""
+    model = tmp_path / "model.vgf"
+    segment = GCPEVGFSegment(3, "graph", model, SpirvDebugNameMap(), [])
+    estimator = NXPerformanceEstimatorPerformanceEstimator(
+        tmp_path,
+        {
+            "nx-performance-estimator": {
+                "system_config": "default",
+                "compiler_config": "default",
+            }
+        },
+        {},
+        collection=_collection(model, [segment]),
+    )
+
+    def gather(_path, advice, **_kwargs) -> None:
+        advice.append(
+            NXAdviceRecord(
+                "advice/segment_0/parallel_branches/1_4_2",
+                "performance",
+                "info",
+                "Parallel advice",
+                affected_entity_ids=(
+                    schema.vgf_source_operator_id(0, 1),
+                    schema.vgf_source_operator_id(0, 2),
+                ),
+                structural_join_entity_id=schema.vgf_source_operator_id(0, 2),
+            )
+        )
+
+    monkeypatch.setattr(
+        "mlia.backend.nx_performance_estimator.performance.add_vgf_performance_advice",
+        gather,
+    )
+    advice: list[NXAdviceRecord] = []
+    estimator._add_segment_advice(advice, segment)
+
+    assert advice[0].id == "advice/segment_3/parallel_branches/1_4_2"
+    assert advice[0].affected_entity_ids == (
+        schema.vgf_source_operator_id(3, 1),
+        schema.vgf_source_operator_id(3, 2),
+    )
+    assert advice[0].structural_join_entity_id == schema.vgf_source_operator_id(3, 2)
 
 
 def _placement_collection(root: Path, placements: tuple[str, ...]) -> NXCollectedData:
@@ -2065,6 +2403,15 @@ def test_source_associations_preserve_scopes_and_provenance(
         performance_db_parser=None,
         chain_performance_metrics={"chain/segment_0/1": stats},
         cascade_performance_metrics={},
+        advice=[
+            NXAdviceRecord(
+                "advice/grouped",
+                "performance",
+                "info",
+                "Grouped NX advice",
+                affected_entity_ids=tuple(source_sets[0]),
+            )
+        ],
         model_performance_stats=NXModelPerformanceStats(
             compiled_size=0,
             cache_cycles=0,
@@ -2088,6 +2435,7 @@ def test_source_associations_preserve_scopes_and_provenance(
     )
     validate_standardized_output(output)
     result = output["results"][0]
+    assert [item["id"] for item in result.get("advice", [])] == ["advice/grouped"]
     entities = {item["id"]: item for item in result["entities"]}
     groups = [item for item in entities.values() if item["kind"] == "performance_group"]
     assert len(groups) == group_count

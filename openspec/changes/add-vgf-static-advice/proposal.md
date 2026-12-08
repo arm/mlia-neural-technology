@@ -25,7 +25,8 @@ compatibility reports.
 - Gather performance and compatibility advice from every prepared graph segment.
 - Preserve segment-scoped advice identities and translate converted TOSA advice
   through debug labels to the report's source entity IDs.
-- Serialize advice only for existing entities placed exclusively on NX.
+- Serialize advice for NX regions, including an explicit unplaced structural
+  join when all computational branch operations are NX placed.
 - Remove the unconditional `performance_metrics` advice entry from target data
   collection; forward backend-produced advice instead. Reports can have no advice.
 

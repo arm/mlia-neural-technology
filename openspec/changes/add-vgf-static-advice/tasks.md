@@ -5,10 +5,9 @@ SPDX-License-Identifier: Apache-2.0
 
 # Tasks
 
-This retrospective checklist distinguishes implemented behavior from remaining
-regression coverage. Checked items were verified against the branch diff or the
-test run recorded below. Pending items do not authorize source changes as part of
-this documentation request.
+This checklist distinguishes implemented behavior from remaining regression
+coverage. Checked items were verified against the branch diff or the test run
+recorded below.
 
 ## 1. Instruction Visitation And Metadata
 
@@ -37,6 +36,26 @@ this documentation request.
 
 - [x] 4.1 Run the advice, compatibility, performance, and Python API test modules together; verified 133 passed and 1 skipped on 2026-10-19 using `uv run --no-sync pytest --no-cov -q`.
 - [x] 4.2 Validate the new Markdown directly with the configured PyMarkdown rules, YAML with the pre-commit hook, and SPDX headers by inspection; `openspec validate add-vgf-static-advice --strict` passes.
+
+## 5. Parallel Branch Structural Join Follow-up
+
+- [x] 5.1 Mark the join in parallel-branch advice and preserve its identity through performance segment and compatibility TOSA mappings.
+- [x] 5.2 Publish a parallel region with an explicit unplaced structural join only when its computational branches are exclusively NX placed; keep the join linked in both result modes.
+- [x] 5.3 Represent a mapped TFLite structural join as an unplaced converted entity without a support check or original TFLite provenance.
+- [x] 5.4 Verify the baseline, two-ADD, two-CONCAT, and three-CONCAT models in performance and compatibility CLI runs; run focused and non-slow tests.
+
+## 6. PR Review Follow-up
+
+- [x] 6.1 Restore the MLIA Core 0.14 floor in project and build requirements.
+- [x] 6.2 Preserve segment-scoped shader source placement and exclude linked EE or mixed sources from performance advice, including structural joins.
+- [x] 6.3 Verify NX-only, EE join, mixed branch, unrelated EE, and cross-segment advice behavior; run relevant tests and build validation (40 performance tests and 859 non-slow tests passed; `uv build` and changed-file pre-commit passed on 2026-12-01).
+- [ ] 6.4 Complete IP review and apply the `checked-and-approved` label through the authorized reviewer before release.
+- [x] 6.5 Infer placement through performance-containment parents while retaining the EE veto; verify grouped sources with module and code-stack parents in standardized output (859 non-slow tests passed; `uv build` and changed-file pre-commit passed on 2026-12-01).
+- [x] 6.6 Accept all recorded TOSA result IDs as parallel forks and link computational forks for placement validation; verify unsupported producer detection, NX/EE fork placement, and graph-input exclusion (198 focused and 861 non-slow tests passed; `uv build` and changed-file pre-commit passed on 2026-12-02).
+- [x] 6.7 Compare scalar floating-point CLAMP limits by encoded value across IDs; verified equal 32/64-bit values match and unequal values do not.
+- [x] 6.8 Count uses from unparsed TOSA operations before accepting a single-use branch path; verified extra uses at intermediate and terminal results while preserving unrelated fork consumers (80 advice tests and 867 non-slow tests passed; changed-file pre-commit passed on 2026-12-03).
+- [x] 6.9 Count all tensor operand uses from parsed TOSA operations, including weight, bias, and repeated operands; verified single-use path behavior while preserving ordinary parallel matches (85 advice tests and 872 non-slow tests passed; changed-file pre-commit passed on 2026-12-04).
+- [x] 6.10 Count graph-output uses of branch results without rejecting exports of the fork or join; verified intermediate and terminal branch outputs (89 advice tests and 876 non-slow tests passed; changed-file pre-commit passed on 2026-12-04).
 
 The repository-wide REUSE hook still fails on pre-existing untracked model and
 capture files without license metadata. None of the new OpenSpec artifacts are

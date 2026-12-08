@@ -25,8 +25,14 @@ _OP_TYPE_ARRAY = 28
 _OP_CONSTANT = 43
 _OP_CONSTANT_COMPOSITE = 44
 _OP_TYPE_TENSOR_ARM = 4163
+_OP_GRAPH_INPUT_ARM = 4184
+_OP_GRAPH_SET_OUTPUT_ARM = 4185
 _TOSA_CONV2D = 2
 _TOSA_DEPTHWISE_CONV2D = 4
+_TOSA_CLAMP = 10
+_TOSA_ADD = 14
+_TOSA_CONCAT = 54
+_TOSA_CAST = 64
 _TOSA_RESCALE = 65
 _TOSA_INSTRUCTION_SET = "TOSA.001000.1"
 _SKIP_CONNECTION_SIZE_THRESHOLD = 128 * 1024
@@ -44,9 +50,52 @@ class NXAdviceRecord:
     severity: str
     message: str
     entity_id: str | None = None
+    affected_entity_ids: tuple[str, ...] = ()
+    structural_join_entity_id: str | None = None
+
+    @property
+    def linked_entity_ids(self) -> tuple[str, ...]:
+        """Return legacy and region links in their original order without duplicates."""
+        return tuple(
+            dict.fromkeys(
+                ((self.entity_id,) if self.entity_id is not None else ())
+                + self.affected_entity_ids
+            )
+        )
+
+
+@dataclass(frozen=True)
+class ParallelBranchMatch:
+    """Similar paths from one TOSA result to one join in a graph segment."""
+
+    segment_index: int
+    fork_id: int
+    join_id: int
+    branches: tuple[tuple[int, ...], ...]
 
 
 _SpirvId: TypeAlias = int
+
+
+@dataclass(frozen=True)
+class _TosaGraphOperation:
+    """Only the dataflow and signature operands needed for branch matching."""
+
+    opcode: int
+    data_inputs: tuple[_SpirvId, ...]
+    attributes: tuple[_SpirvId, ...] = ()
+    weight_id: _SpirvId | None = None
+
+
+# TOSA.001000.1 operand positions, after the five-word OpExtInst prefix.
+# Unknown operations are excluded instead of treating attribute IDs as edges.
+_UNARY_GRAPH_OPERANDS: dict[int, tuple[int, int]] = {
+    _TOSA_CONV2D: (10, 5),
+    _TOSA_DEPTHWISE_CONV2D: (10, 5),
+    _TOSA_CLAMP: (4, 3),
+    _TOSA_CAST: (1, 0),
+    _TOSA_RESCALE: (10, 5),
+}
 
 
 @dataclass
@@ -80,15 +129,22 @@ class _SpirvSegmentState:
 
     tosa_sets: set[_SpirvId] = field(default_factory=set)
     integer_types: dict[_SpirvId, tuple[int, bool]] = field(default_factory=dict)
+    float_types: dict[_SpirvId, int] = field(default_factory=dict)
     element_bit_widths: dict[_SpirvId, int] = field(default_factory=dict)
     integers: dict[_SpirvId, int] = field(default_factory=dict)
+    floats: dict[_SpirvId, tuple[int, int]] = field(default_factory=dict)
     shape_array_lengths: dict[_SpirvId, int] = field(default_factory=dict)
     shapes: dict[_SpirvId, tuple[int, ...]] = field(default_factory=dict)
     tensor_shapes: dict[_SpirvId, tuple[int, ...] | None] = field(default_factory=dict)
+    value_types: dict[_SpirvId, _SpirvId] = field(default_factory=dict)
     value_shapes: dict[_SpirvId, tuple[int, ...] | None] = field(default_factory=dict)
     tensor_sizes: dict[_SpirvId, int] = field(default_factory=dict)
     value_sizes: dict[_SpirvId, int] = field(default_factory=dict)
     parents: dict[_SpirvId, set[_SpirvId]] = field(default_factory=dict)
+    repeated_tosa_operands: set[_SpirvId] = field(default_factory=set)
+    graph_inputs: set[_SpirvId] = field(default_factory=set)
+    graph_outputs: set[_SpirvId] = field(default_factory=set)
+    graph_ops: dict[_SpirvId, _TosaGraphOperation] = field(default_factory=dict)
     advice_predicates: _SpirvAdvicePredicates = field(
         default_factory=_SpirvAdvicePredicates
     )
@@ -99,6 +155,7 @@ def _spirv_op_callback(
     operation: bytes,
     out_advice: list[NXAdviceRecord],
     segment_state: dict[int, _SpirvSegmentState],
+    collect_graph: bool = False,
 ) -> None:
     if len(operation) < 4:
         return
@@ -125,6 +182,7 @@ def _spirv_op_callback(
     elif opcode == _OP_TYPE_FLOAT and word_count >= 3:
         # words: [header, type_id, bit_width, optional floating-point encoding].
         _header, type_id, bit_width, *_encoding = words
+        segment_data.float_types[type_id] = bit_width
         segment_data.element_bit_widths[type_id] = bit_width
     elif opcode == _OP_CONSTANT and word_count >= 4:
         # words: [header, type_id, result_id, ...literal value words].
@@ -138,6 +196,10 @@ def _spirv_op_callback(
                 if signed and value & (1 << (width - 1)):
                     value -= 1 << width
                 segment_data.integers[result_id] = value
+        float_width = segment_data.float_types.get(type_id)
+        if float_width in (16, 32, 64) and word_count == 3 + (float_width + 31) // 32:
+            bits = int.from_bytes(operation[12:], "little") & ((1 << float_width) - 1)
+            segment_data.floats[result_id] = (float_width, bits)
     elif opcode == _OP_TYPE_ARRAY and word_count == 4:
         # words: [header, type_id, element_type_id, length_constant_id].
         # OpTypeTensorARM shapes are integer arrays, not tensor constants.
@@ -190,6 +252,7 @@ def _spirv_op_callback(
     if opcode in _TENSOR_VALUE_OPCODES and word_count >= 3:
         # words: [header, result_type_id, result_id, ...opcode-specific operands].
         _header, result_type_id, result_id, *_operands = words
+        segment_data.value_types[result_id] = result_type_id
         segment_data.value_shapes[result_id] = segment_data.tensor_shapes.get(
             result_type_id
         )
@@ -197,6 +260,12 @@ def _spirv_op_callback(
             segment_data.value_sizes[result_id] = segment_data.tensor_sizes[
                 result_type_id
             ]
+
+    if collect_graph and opcode == _OP_GRAPH_INPUT_ARM and word_count >= 4:
+        segment_data.graph_inputs.add(words[2])
+    elif collect_graph and opcode == _OP_GRAPH_SET_OUTPUT_ARM and word_count >= 3:
+        # words: [header, value_id, output_index_id, optional element_index_id].
+        segment_data.graph_outputs.add(words[1])
 
     if opcode != _OP_EXT_INST or word_count < 5:
         return
@@ -206,9 +275,17 @@ def _spirv_op_callback(
         return
     # TOSA operands are IDs. Read all of them, including those beyond the prefix
     # used for CONV2D, then discard non-TOSA producers after reading the segment.
-    segment_data.parents[result_id] = set(
-        struct.unpack_from(f"<{word_count - 5}I", operation, 20)
-    )
+    operands = struct.unpack_from(f"<{word_count - 5}I", operation, 20)
+    segment_data.parents[result_id] = set(operands)
+    if collect_graph:
+        seen_operands: set[_SpirvId] = set()
+        for operand_id in operands:
+            if operand_id in seen_operands:
+                segment_data.repeated_tosa_operands.add(operand_id)
+            seen_operands.add(operand_id)
+        _record_graph_operation(
+            segment_data, operation, word_count, result_id, instruction
+        )
     if word_count == 15:
         if instruction == _TOSA_CONV2D:
             _conv2d_callback(segment_idx, words, segment_data, out_advice)
@@ -219,6 +296,44 @@ def _spirv_op_callback(
 
     if instruction == _TOSA_RESCALE and word_count > 10:
         segment_data.advice_predicates.add_rescale(words[10], result_id)
+
+
+def _record_graph_operation(
+    state: _SpirvSegmentState,
+    operation: bytes,
+    word_count: int,
+    result_id: _SpirvId,
+    instruction: int,
+) -> None:
+    """Record known TOSA data operands without following constant operands."""
+    if instruction not in _UNARY_GRAPH_OPERANDS and instruction not in (
+        _TOSA_ADD,
+        _TOSA_CONCAT,
+    ):
+        return
+    operands = struct.unpack_from(f"<{word_count - 5}I", operation, 20)
+    unary = _UNARY_GRAPH_OPERANDS.get(instruction)
+    if unary is not None:
+        expected_count, data_index = unary
+        if len(operands) != expected_count:
+            return
+        convolution = instruction in (_TOSA_CONV2D, _TOSA_DEPTHWISE_CONV2D)
+        state.graph_ops[result_id] = _TosaGraphOperation(
+            opcode=instruction,
+            data_inputs=(operands[data_index],),
+            attributes=tuple(
+                value
+                for index, value in enumerate(operands)
+                if index != data_index and (not convolution or index not in (6, 7))
+            ),
+            weight_id=operands[6] if convolution else None,
+        )
+    elif instruction == _TOSA_ADD and len(operands) == 2:
+        state.graph_ops[result_id] = _TosaGraphOperation(instruction, operands)
+    elif instruction == _TOSA_CONCAT and len(operands) >= 3:
+        state.graph_ops[result_id] = _TosaGraphOperation(
+            instruction, operands[1:], (operands[0],)
+        )
 
 
 def _add_skip_connection_advice(
@@ -394,6 +509,188 @@ def _depthwise_conv2d_callback(
     )
 
 
+def _branch_signature(
+    state: _SpirvSegmentState, branch: tuple[_SpirvId, ...]
+) -> tuple[tuple[object, ...], ...] | None:
+    """Describe one path without requiring identical learned weights."""
+    signature: list[tuple[object, ...]] = []
+    for op_id in branch:
+        graph_op = state.graph_ops[op_id]
+        shape = state.value_shapes.get(op_id)
+        result_type = state.value_types.get(op_id)
+        if shape is None or result_type is None:
+            return None
+        weight_shape = None
+        weight_type = None
+        if graph_op.weight_id is not None:
+            weight_shape = state.value_shapes.get(graph_op.weight_id)
+            weight_type = state.value_types.get(graph_op.weight_id)
+            if weight_shape is None or weight_type is None:
+                return None
+        attributes = tuple(
+            ("integer", state.integers[value_id])
+            if value_id in state.integers
+            else ("float", *state.floats[value_id])
+            if value_id in state.floats
+            else ("array", state.shapes[value_id])
+            if value_id in state.shapes
+            else ("id", value_id)
+            for value_id in graph_op.attributes
+        )
+        signature.append(
+            (graph_op.opcode, shape, result_type, weight_shape, weight_type, attributes)
+        )
+    return tuple(signature)
+
+
+def _path_to_join(
+    fork_id: _SpirvId,
+    child_id: _SpirvId,
+    state: _SpirvSegmentState,
+    consumers: dict[_SpirvId, set[_SpirvId]],
+) -> tuple[_SpirvId, tuple[_SpirvId, ...]] | None:
+    """Follow an unambiguous unary path from a fork to an ADD or CONCAT."""
+    previous = fork_id
+    current = child_id
+    path: list[_SpirvId] = []
+    visited = {fork_id}
+    while current not in visited:
+        visited.add(current)
+        graph_op = state.graph_ops.get(current)
+        if graph_op is None or graph_op.opcode not in _UNARY_GRAPH_OPERANDS:
+            return None
+        if graph_op.data_inputs != (previous,):
+            return None
+        path.append(current)
+        if current in state.repeated_tosa_operands or current in state.graph_outputs:
+            return None
+        next_ops = consumers.get(current, set())
+        if len(next_ops) != 1:
+            return None
+        next_id = next(iter(next_ops))
+        next_op = state.graph_ops.get(next_id)
+        if next_op is None:
+            return None
+        if next_op.opcode in (_TOSA_ADD, _TOSA_CONCAT):
+            if current not in next_op.data_inputs:
+                return None
+            return next_id, tuple(path)
+        previous, current = current, next_id
+    return None
+
+
+def _detect_segment_parallel_branches(
+    segment_index: int, state: _SpirvSegmentState
+) -> list[ParallelBranchMatch]:
+    """Group equal path signatures that leave the same fork and reach a join."""
+    consumers: dict[_SpirvId, set[_SpirvId]] = {}
+    # Every TOSA tensor use counts, even when it is a parsed operation's weight
+    # or bias. The path walker still follows only supported data-input edges.
+    for op_id, operands in state.parents.items():
+        for input_id in operands:
+            if input_id in state.parents or input_id in state.graph_inputs:
+                consumers.setdefault(input_id, set()).add(op_id)
+
+    matches: list[ParallelBranchMatch] = []
+    for fork_id, children in sorted(consumers.items()):
+        if len(children) < 2:
+            continue
+        groups: dict[
+            tuple[_SpirvId, tuple[tuple[object, ...], ...]],
+            list[tuple[_SpirvId, ...]],
+        ] = {}
+        for child_id in sorted(children):
+            path = _path_to_join(fork_id, child_id, state, consumers)
+            if path is None:
+                continue
+            join_id, branch = path
+            signature = _branch_signature(state, branch)
+            if signature is not None:
+                groups.setdefault((join_id, signature), []).append(branch)
+        for (join_id, _signature), branches in groups.items():
+            if len(branches) >= 2:
+                matches.append(
+                    ParallelBranchMatch(
+                        segment_index, fork_id, join_id, tuple(branches)
+                    )
+                )
+    return matches
+
+
+def _collect_segment_states(
+    vgf_path: Path,
+    advice: list[NXAdviceRecord],
+    instructions: Path | None,
+    *,
+    collect_graph: bool = False,
+) -> dict[int, _SpirvSegmentState]:
+    """Parse instructions once per segment for static graph analysis."""
+    segment_state: dict[int, _SpirvSegmentState] = {}
+    callback = partial(
+        _spirv_op_callback,
+        out_advice=advice,
+        segment_state=segment_state,
+        collect_graph=collect_graph,
+    )
+    if instructions is None:
+        for_each_vgf_op(vgf_path, callback)
+    else:
+        for_each_collected_instruction(instructions, callback)
+    return segment_state
+
+
+def detect_similar_parallel_branches(
+    vgf_path: Path, *, instructions: Path | None = None
+) -> list[ParallelBranchMatch]:
+    """Find shaped unary paths with one TOSA fork and an ADD/CONCAT join."""
+    states = _collect_segment_states(vgf_path, [], instructions, collect_graph=True)
+    return [
+        match
+        for segment_index, state in states.items()
+        for match in _detect_segment_parallel_branches(segment_index, state)
+    ]
+
+
+def _add_parallel_branch_advice(
+    segment_index: int,
+    state: _SpirvSegmentState,
+    advice: list[NXAdviceRecord],
+) -> None:
+    """Recommend reviewing matched regions without assuming equivalent weights."""
+    for match in _detect_segment_parallel_branches(segment_index, state):
+        operation_ids = (
+            ((match.fork_id,) if match.fork_id in state.parents else ())
+            + tuple(op_id for branch in match.branches for op_id in branch)
+            + (match.join_id,)
+        )
+        advice.append(
+            NXAdviceRecord(
+                id=(
+                    f"advice/segment_{segment_index}/parallel_branches/"
+                    f"{match.fork_id}_{match.join_id}_{match.branches[0][0]}"
+                ),
+                category="performance",
+                severity="info",
+                message=(
+                    f"{len(match.branches)} structurally similar branches converge "
+                    f"at operation {match.join_id}. Review whether shared work or "
+                    "an equivalent consolidated operation can replace them while "
+                    "preserving each branch's weights, quantization, and outputs. "
+                    "Check model accuracy and compare GCPE estimates before adopting "
+                    "a change; structural similarity alone does not establish a "
+                    "performance gain."
+                ),
+                affected_entity_ids=tuple(
+                    schema.vgf_source_operator_id(segment_index, op_id)
+                    for op_id in operation_ids
+                ),
+                structural_join_entity_id=schema.vgf_source_operator_id(
+                    segment_index, match.join_id
+                ),
+            )
+        )
+
+
 def add_vgf_performance_advice(
     vgf_path: Path,
     advice: list[NXAdviceRecord],
@@ -401,15 +698,9 @@ def add_vgf_performance_advice(
     instructions: Path | None = None,
 ) -> None:
     """Apply frontend advice rules to local or collected model instructions."""
-    segment_state: dict[int, _SpirvSegmentState] = {}
-    callback = partial(
-        _spirv_op_callback,
-        out_advice=advice,
-        segment_state=segment_state,
+    segment_state = _collect_segment_states(
+        vgf_path, advice, instructions, collect_graph=True
     )
-    if instructions is None:
-        for_each_vgf_op(vgf_path, callback)
-    else:
-        for_each_collected_instruction(instructions, callback)
     for segment_idx, state in segment_state.items():
         _add_skip_connection_advice(segment_idx, state, advice)
+        _add_parallel_branch_advice(segment_idx, state, advice)

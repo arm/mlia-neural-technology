@@ -28,6 +28,7 @@ from mlia.backend.nx_performance_estimator.output_parsing import (
 )
 from mlia.backend.nx_performance_estimator.provenance import (
     NXProvenanceEntityBuilder,
+    source_operator_ids_from_api_label,
 )
 from mlia.backend.nx_performance_estimator.config import (
     get_nx_resource_dir,
@@ -142,6 +143,7 @@ class NXSegmentPerformanceEntities:
     cascade_ids: list[str]
     structural_source_operator_ids: list[str] = field(default_factory=list)
     structural_source_operator_names: dict[str, str] = field(default_factory=dict)
+    ee_source_operator_ids: list[str] = field(default_factory=list)
 
     @property
     def entity_id(self) -> str:
@@ -361,22 +363,71 @@ class NXPerformanceEstimatorPerformanceMetrics:
         self, entities: list[schema.Entity]
     ) -> list[schema.Advice]:
         """Keep static advice scoped to NX entities retained in this result."""
-        nx_entity_ids = {
-            entity.id
-            for entity in entities
-            if entity.placement == schema.PlacementType.NX.value
+        entities_by_id = {entity.id: entity for entity in entities}
+        structural_ids = {
+            source_id
+            for segment in self.segment_entities or []
+            for source_id in segment.structural_source_operator_ids
         }
-        return [
-            schema.Advice(
-                id=record.id,
-                category=schema.AdviceCategory(record.category),
-                severity=schema.AdviceSeverity(record.severity),
-                message=record.message,
-                affected_entity_ids=[record.entity_id],
+        ee_source_ids = {
+            source_id
+            for segment in self.segment_entities or []
+            for source_id in segment.ee_source_operator_ids
+        }
+
+        def is_nx_entity(entity_id: str, visited: frozenset[str] = frozenset()) -> bool:
+            entity = entities_by_id.get(entity_id)
+            if entity is None or entity_id in visited:
+                return False
+            if entity.placement is not None:
+                return entity.placement == schema.PlacementType.NX.value
+            performance_parent_ids = [
+                parent_id
+                for parent_id in entity.parent_ids
+                if (parent := entities_by_id.get(parent_id)) is not None
+                and parent.kind in {"chain", "performance_group"}
+            ]
+            return bool(performance_parent_ids) and all(
+                is_nx_entity(parent_id, visited | {entity_id})
+                for parent_id in performance_parent_ids
             )
-            for record in self.advice or []
-            if record.entity_id is not None and record.entity_id in nx_entity_ids
-        ]
+
+        result = []
+        for record in self.advice or []:
+            affected_ids = record.linked_entity_ids
+            join_id = record.structural_join_entity_id
+
+            def is_eligible(entity_id: str) -> bool:
+                if entity_id in ee_source_ids:
+                    return False
+                if is_nx_entity(entity_id):
+                    return True
+                entity = entities_by_id.get(entity_id)
+                return (
+                    entity_id == join_id
+                    and entity_id in structural_ids
+                    and entity is not None
+                    and entity.kind == schema.ENTITY_KIND_SOURCE_OPERATOR
+                    and entity.placement is None
+                    and len(entity.parent_ids) == 1
+                    and entity.parent_ids[0].startswith("segment/")
+                    and entity.parent_ids[0] in entities_by_id
+                )
+
+            if not affected_ids or not all(
+                is_eligible(entity_id) for entity_id in affected_ids
+            ):
+                continue
+            result.append(
+                schema.Advice(
+                    id=record.id,
+                    category=schema.AdviceCategory(record.category),
+                    severity=schema.AdviceSeverity(record.severity),
+                    message=record.message,
+                    affected_entity_ids=list(affected_ids),
+                )
+            )
+        return result
 
     def _build_model_metrics(self) -> list[schema.Metric]:
         """Normalize parsed NX model statistics through the shared metric policy."""
@@ -704,6 +755,17 @@ def build_performance_metrics_from_segment_databases(
     segment_entities: list[NXSegmentPerformanceEntities] = []
 
     for segment in segment_databases:
+        ee_source_operator_ids: list[str] = []
+        for labels in segment.debug_database.get(
+            "shader_op_id_to_api_labels", {}
+        ).values():
+            for label in labels:
+                _append_unique_items(
+                    ee_source_operator_ids,
+                    source_operator_ids_from_api_label(
+                        label, segment.segment_index, segment.debug_names
+                    ),
+                )
         perf_stats = NXPerformanceStats(
             debug_db=segment.debug_database,
             performance_db=segment.performance_database,
@@ -731,6 +793,7 @@ def build_performance_metrics_from_segment_databases(
                 structural_source_operator_names=dict(
                     segment.structural_source_operator_names
                 ),
+                ee_source_operator_ids=ee_source_operator_ids,
             )
         )
         model_performance_stats = (
@@ -807,6 +870,21 @@ class NXPerformanceEstimatorPerformanceEstimator(
                     f"source_operator/segment_{segment.segment_index}/",
                     1,
                 )
+            affected_entity_ids = tuple(
+                item.replace(
+                    "source_operator/segment_0/",
+                    f"source_operator/segment_{segment.segment_index}/",
+                    1,
+                )
+                for item in record.affected_entity_ids
+            )
+            structural_join_entity_id = record.structural_join_entity_id
+            if structural_join_entity_id is not None:
+                structural_join_entity_id = structural_join_entity_id.replace(
+                    "source_operator/segment_0/",
+                    f"source_operator/segment_{segment.segment_index}/",
+                    1,
+                )
             # Prepared files have local segment zero; keep original namespaces.
             advice.append(
                 replace(
@@ -817,6 +895,8 @@ class NXPerformanceEstimatorPerformanceEstimator(
                         1,
                     ),
                     entity_id=entity_id,
+                    affected_entity_ids=affected_entity_ids,
+                    structural_join_entity_id=structural_join_entity_id,
                 )
             )
 

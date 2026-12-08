@@ -125,6 +125,40 @@ and link to the merge operation.
 - **THEN** these IDs are excluded from traversal and cannot establish a skip connection
 - **AND** the stored operand relationships remain unchanged
 
+### Requirement: Match parallel branches conservatively
+
+Parallel-branch signatures SHALL compare supported scalar floating-point
+attributes by width and exact encoded value, independent of their result IDs.
+A supported branch path SHALL have exactly one tensor operand use at every
+branch result. References from parsed and unparsed TOSA operations, including
+weight and bias operands and repeated uses within one operation, SHALL count.
+An OpGraphSetOutputARM reference to a branch result SHALL also count as a use.
+Only supported data-input edges SHALL extend the matched path.
+
+#### Scenario: Equal floating-point CLAMP limits
+
+- **WHEN** corresponding CLAMP limits have equal encoded floating-point values under different result IDs
+- **THEN** the limits do not prevent otherwise identical branches from matching
+- **AND** different limits do not match
+
+#### Scenario: Additional unparsed TOSA consumer
+
+- **WHEN** a branch result feeds both its matched path and an unparsed TOSA operation
+- **THEN** that branch is not treated as a single-use path to the join
+- **AND** an unparsed consumer of the shared fork does not invalidate otherwise matching branches
+
+#### Scenario: Secondary use by a parsed TOSA operation
+
+- **WHEN** a branch result also supplies a parsed CONV2D weight or bias, or appears twice in one CONCAT
+- **THEN** that branch is not treated as a single-use path to the join
+- **AND** ordinary branches with distinct learned weights remain eligible
+
+#### Scenario: Exported branch result
+
+- **WHEN** a result within a supported branch path also supplies a graph output
+- **THEN** that branch is not treated as a single-use path to the join
+- **AND** exporting the shared fork or join alone does not invalidate the match
+
 ### Requirement: Gather advice across graph segments
 
 Performance and compatibility analysis SHALL gather advice from every prepared
@@ -154,18 +188,58 @@ an exact match is absent. Unmatched labels SHALL NOT invent source attribution.
 - **WHEN** a VGF advice operation cannot be mapped to a TOSA source entity
 - **THEN** its standardized advice is omitted
 
-### Requirement: Publish advice only for NX entities
+### Requirement: Publish advice only for NX regions
 
-Standardized compatibility and performance results SHALL publish advice only when
-its affected entity exists in that result and has placement exactly NX. Each
-published record SHALL carry its advice ID, performance category, info severity,
-message, and affected entity ID. EE, mixed NX/EE, unplaced, missing, and unlinked
-records SHALL be omitted.
+Standardized compatibility and performance results SHALL publish advice only
+when its affected entities exist in the result. A multi-operation region SHALL
+require every computational operation to be exclusively NX placed. An unplaced
+source operation may inherit NX placement from its parent performance group and
+chain. This inference SHALL use retained performance-containment parents only;
+`nn_module` and `code_stack` provenance parents SHALL NOT veto an NX lineage or
+establish one on their own. A parallel-branch record MAY also link its
+explicitly identified structural join when every computational branch operation
+is exclusively NX placed. For converted TFLite compatibility, that join SHALL
+use a result-local converted entity without an added support check or invented
+TFLite provenance.
+Each published record SHALL carry its advice ID, performance category, info
+severity, message, and affected entity IDs. EE, mixed NX/EE, unrelated unplaced,
+missing, and unlinked region entities SHALL prevent publication. Existing
+single-entity compatibility advice may retain NX/EE placement evidence.
+Performance results SHALL use shader debug labels as EE placement evidence even
+when an affected source operation also appears in an NX chain or is an otherwise
+eligible structural join. This evidence SHALL be scoped to its graph segment.
+Parallel-branch matching SHALL accept any recorded TOSA operation result as a
+fork candidate and include a TOSA fork in the affected region for placement
+validation. Graph inputs SHALL remain unlinked.
+
+#### Scenario: TOSA fork outside the supported branch operations
+
+- **WHEN** a TOSA producer such as pooling feeds two matching supported branches
+- **THEN** the detector identifies the parallel region and links the fork in its advice
+- **AND** EE or mixed placement of the fork prevents publication
 
 #### Scenario: Mixed placements
 
-- **WHEN** qualifying advice records reference NX, EE, NX/EE, and unplaced entities
-- **THEN** only records linked to NX entities appear in standardized advice
+- **WHEN** a multi-operation advice region includes an EE, NX/EE, or unrelated unplaced operation
+- **THEN** the region advice is omitted
+
+#### Scenario: Structural CONCAT join
+
+- **WHEN** similar branches are placed on NX and their CONCAT join is an existing unplaced structural operation
+- **THEN** performance and compatibility advice link the branch operations and the join
+- **AND** a converted TFLite compatibility result does not count that join as a separately assessed operator
+
+#### Scenario: Shader-placed source in a performance region
+
+- **WHEN** a structural join or an NX-chain branch also maps to a shader operation in the same segment
+- **THEN** performance advice linking that source operation is omitted
+- **AND** advice for unrelated NX sources or another segment remains eligible
+
+#### Scenario: Grouped NX source with provenance parents
+
+- **WHEN** a source operation belongs to an NX performance group and also has unplaced module or code-stack parents
+- **THEN** performance advice for that source remains eligible unless shader placement identifies it as EE
+- **AND** a source with only provenance parents remains ineligible
 
 ### Requirement: Preserve backend advice without a generic fallback
 

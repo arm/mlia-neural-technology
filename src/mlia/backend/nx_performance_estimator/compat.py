@@ -526,12 +526,42 @@ class NXModelCompatibilityInfo:
                         else None
                     ),
                 )
+        else:
+            for record in self.advice:
+                join_id = record.structural_join_entity_id
+                if (
+                    join_id is None
+                    or join_id not in self._structural_source_operator_ids
+                    or join_id in converted_ids_by_source
+                ):
+                    continue
+                converted_id = join_id.removeprefix(
+                    f"{schema.ENTITY_KIND_SOURCE_OPERATOR}/"
+                )
+                entity_id = f"{_CONVERTED_OPERATOR_ENTITY_KIND}/{converted_id}"
+                converted_operator_entities.append(
+                    schema.Entity(
+                        id=entity_id,
+                        kind=_CONVERTED_OPERATOR_ENTITY_KIND,
+                        name=self._structural_source_operator_names.get(
+                            join_id, join_id
+                        ),
+                        placement=None,
+                    )
+                )
+                converted_ids_by_source[join_id] = [entity_id]
 
         entities = [*provenance_builder.entities(), *converted_operator_entities]
+        entities_by_id = {entity.id: entity for entity in entities}
         nx_entity_ids = {
             entity.id
             for entity in entities
             if entity.placement in (schema.PlacementType.NX.value, "NX/EE")
+        }
+        exclusive_nx_entity_ids = {
+            entity.id
+            for entity in entities
+            if entity.placement == schema.PlacementType.NX.value
         }
         source_prefix = f"{schema.ENTITY_KIND_SOURCE_OPERATOR}/"
         output_advice: list[schema.Advice] = []
@@ -546,27 +576,62 @@ class NXModelCompatibilityInfo:
                 )
             )
         for record in self.advice:
-            entity_id = record.entity_id
-            if entity_id is None:
+            linked_ids = record.linked_entity_ids
+            if not linked_ids:
                 continue
-            affected_ids = (
-                converted_ids_by_source.get(entity_id, [])
-                if not source_operator_attribution_available
-                and entity_id.startswith(source_prefix)
-                else [entity_id]
+            require_complete_region = bool(record.affected_entity_ids)
+            join_id = record.structural_join_entity_id
+            mapped_join_ids = (
+                converted_ids_by_source.get(join_id, [])
+                if join_id is not None and not source_operator_attribution_available
+                else [join_id]
             )
-            affected_ids = [item for item in affected_ids if item in nx_entity_ids]
-            if not affected_ids:
-                continue
-            output_advice.append(
-                schema.Advice(
-                    id=record.id,
-                    category=schema.AdviceCategory(record.category),
-                    severity=schema.AdviceSeverity(record.severity),
-                    message=record.message,
-                    affected_entity_ids=affected_ids,
+
+            def is_eligible(entity_id: str) -> bool:
+                if entity_id in (
+                    exclusive_nx_entity_ids if join_id is not None else nx_entity_ids
+                ):
+                    return True
+                entity = entities_by_id.get(entity_id)
+                return (
+                    join_id in self._structural_source_operator_ids
+                    and entity_id in mapped_join_ids
+                    and entity is not None
+                    and entity.placement is None
+                    and entity.kind
+                    == (
+                        schema.ENTITY_KIND_SOURCE_OPERATOR
+                        if source_operator_attribution_available
+                        else _CONVERTED_OPERATOR_ENTITY_KIND
+                    )
                 )
-            )
+
+            affected_ids: list[str] = []
+            for entity_id in linked_ids:
+                mapped_ids = (
+                    converted_ids_by_source.get(entity_id, [])
+                    if not source_operator_attribution_available
+                    and entity_id.startswith(source_prefix)
+                    else [entity_id]
+                )
+                if require_complete_region and (
+                    not mapped_ids or any(not is_eligible(item) for item in mapped_ids)
+                ):
+                    break
+                affected_ids.extend(item for item in mapped_ids if is_eligible(item))
+            else:
+                if not affected_ids:
+                    continue
+                affected_ids = list(dict.fromkeys(affected_ids))
+                output_advice.append(
+                    schema.Advice(
+                        id=record.id,
+                        category=schema.AdviceCategory(record.category),
+                        severity=schema.AdviceSeverity(record.severity),
+                        message=record.message,
+                        affected_entity_ids=affected_ids,
+                    )
+                )
         entity_kinds = provenance_builder.entity_kind_declarations()
         if converted_operator_entities:
             entity_kinds.append(schema.EntityKind(id=_CONVERTED_OPERATOR_ENTITY_KIND))
@@ -720,6 +785,37 @@ class NXCompatibilityChecker:
                         f"source_operator/segment_{segment.segment_index}/",
                         1,
                     )
+            if location_to_ops is not None:
+                if any(
+                    item not in tosa_entity_ids for item in record.affected_entity_ids
+                ):
+                    continue
+                affected_entity_ids = tuple(
+                    tosa_entity_ids[item] for item in record.affected_entity_ids
+                )
+                structural_join_entity_id = (
+                    tosa_entity_ids.get(record.structural_join_entity_id)
+                    if record.structural_join_entity_id is not None
+                    else None
+                )
+            else:
+                affected_entity_ids = tuple(
+                    item.replace(
+                        "source_operator/segment_0/",
+                        f"source_operator/segment_{segment.segment_index}/",
+                        1,
+                    )
+                    for item in record.affected_entity_ids
+                )
+                structural_join_entity_id = (
+                    record.structural_join_entity_id.replace(
+                        "source_operator/segment_0/",
+                        f"source_operator/segment_{segment.segment_index}/",
+                        1,
+                    )
+                    if record.structural_join_entity_id is not None
+                    else None
+                )
             # Each generated file has local segment index zero. Restore the
             # original segment namespace so advice IDs remain unique.
             comp_info.advice.append(
@@ -731,6 +827,8 @@ class NXCompatibilityChecker:
                         1,
                     ),
                     entity_id=entity_id,
+                    affected_entity_ids=affected_entity_ids,
+                    structural_join_entity_id=structural_join_entity_id,
                 )
             )
 
