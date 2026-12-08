@@ -608,8 +608,8 @@ def test_parse_debug_database_uses_empty_list_for_blank_api_labels() -> None:
     }
 
 
-def test_parse_debug_database_invalid_num_db_headers() -> None:
-    """Test error is raised if the debug database has too many headers."""
+def test_parse_debug_database_incomplete_rows() -> None:
+    """Reject rows missing values for declared columns."""
     contents = (
         "<?xml version='1.0' encoding='utf-8' ?>\n"
         '<![CDATA[\n"id", "api_id"\n]]>\n'
@@ -622,7 +622,7 @@ def test_parse_debug_database_invalid_num_db_headers() -> None:
     )
     parser = NXDebugDatabaseParser()
     parser.raw_xmlish = contents
-    with pytest.raises(RuntimeError, match="Unsupported number of headers"):
+    with pytest.raises(RuntimeError, match="Expected 4 columns"):
         parser.parse_debug_database()
 
 
@@ -665,8 +665,8 @@ def test_make_parsed_db_debug_db() -> None:
     assert parser.debug_db["stripe_op_id_to_chain_op_id"]["0"] == ["603"]
 
 
-def test_make_parsed_db_debug_db_invalid_num_headers() -> None:
-    """Test error is raised if the debug database has too many headers."""
+def test_make_parsed_db_debug_db_incomplete_rows() -> None:
+    """Reject rows missing values for declared columns."""
     contents = (
         "<?xml version='1.0' encoding='utf-8' ?>\n"
         '<![CDATA[\n"id", "api_id"\n]]>\n'
@@ -680,7 +680,7 @@ def test_make_parsed_db_debug_db_invalid_num_headers() -> None:
     parser = NXDebugDatabaseParser()
     table_elements = contents.split('<table name="')[1:]
 
-    with pytest.raises(RuntimeError, match="Unsupported number of headers"):
+    with pytest.raises(RuntimeError, match="Expected 4 columns"):
         for table_element in table_elements:
             table_name = table_element.split('">')[0]
             table_data = parser.extract_cdata(table_element)
@@ -880,3 +880,25 @@ def test_parse_debug_database_retains_legacy_semicolon_splitting_without_known_l
     records = parser.parse_debug_database()
 
     assert records["tosa_op_id_to_api_labels"]["879"] == ["first", "second"]
+
+
+def test_parse_debug_database_r60_tensor_columns() -> None:
+    """Read r60 tensor metadata without losing operation labels or comma offsets."""
+    parser = NXDebugDatabaseParser()
+    parser.raw_xmlish = (
+        '<table name="tosa_op_id"><![CDATA[\n'
+        '"id", "tosa_op", "api_labels", "operand_tensor_usages", '
+        '"operand_tensor_ids", "operand_tensor_offsets", "result_tensor_usages", '
+        '"result_tensor_ids", "result_tensor_offsets"\n'
+        '78, Conv2D, "[""conv, layer""]", IFM;Weights;, 69;71;, '
+        '"0, 0, 0, 0;0, 0, 0, 0;", OFM;, 80;, "0, 0, 0, 0;"\n'
+        "]]></table>"
+    )
+    records = parser.parse_debug_database()
+    assert records["tosa_op_id_to_tosa_op"] == {"78": ["Conv2D"]}
+    assert records["tosa_op_id_to_api_labels"] == {"78": ["conv, layer"]}
+    assert records["tosa_op_id_to_operand_tensor_ids"] == {"78": ["69", "71"]}
+    assert records["tosa_op_id_to_operand_tensor_offsets"] == {
+        "78": ["0, 0, 0, 0", "0, 0, 0, 0"]
+    }
+    assert records["tosa_op_id_to_result_tensor_offsets"] == {"78": ["0, 0, 0, 0"]}

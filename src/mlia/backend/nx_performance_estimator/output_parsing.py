@@ -18,11 +18,6 @@ from mlia.nx_utils.misc import list_to_dict
 
 PerformanceDatabaseContentsType = List[Dict[str, Any]]
 DebugDatabaseContentsType = Dict[str, Dict[str, List]]
-# All of the tables in the debug database have two columns,
-# except for one table that has three. This constant helps
-# us handle that case and error catching.
-MAX_NUM_DEBUG_DB_HEADERS = 3
-
 logger = logging.getLogger(__name__)
 
 
@@ -332,12 +327,6 @@ class NXDebugDatabaseParser(NXOutputParser):
         headers: list[str],
     ) -> None:
         """Parse each value column according to its header."""
-        if len(headers) > MAX_NUM_DEBUG_DB_HEADERS:
-            raise RuntimeError(
-                f"Unsupported number of headers. Found {len(headers)} headers but "
-                f"max {MAX_NUM_DEBUG_DB_HEADERS} headers supported."
-            )
-
         columns = [
             (index, header, f"{table_name}_to_{header}")
             for index, header in enumerate(headers[1:], start=1)
@@ -346,6 +335,10 @@ class NXDebugDatabaseParser(NXOutputParser):
             self.debug_db[mapping_key] = {}
 
         for row in csv_reader:
+            if len(row) < len(headers):
+                raise RuntimeError(
+                    f"Expected {len(headers)} columns in {table_name}, found {len(row)}"
+                )
             for index, header, mapping_key in columns:
                 # Legacy dumps leave commas inside the final field unquoted.
                 raw_value = (
