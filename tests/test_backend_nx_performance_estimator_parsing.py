@@ -882,8 +882,8 @@ def test_parse_debug_database_retains_legacy_semicolon_splitting_without_known_l
     assert records["tosa_op_id_to_api_labels"]["879"] == ["first", "second"]
 
 
-def test_parse_debug_database_r60_tensor_columns() -> None:
-    """Read r60 tensor metadata without losing operation labels or comma offsets."""
+def test_parse_debug_database_extended_tensor_columns() -> None:
+    """Preserve commas in operation labels and tensor offsets."""
     parser = NXDebugDatabaseParser()
     parser.raw_xmlish = (
         '<table name="tosa_op_id"><![CDATA[\n'
