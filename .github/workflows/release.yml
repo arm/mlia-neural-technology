@@ -10,6 +10,11 @@ on:
     tags:
       - "v*.*.*"
   workflow_dispatch:
+    inputs:
+      upload-source:
+        description: Upload scanned source files to Black Duck for side-by-side review.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -40,8 +45,9 @@ jobs:
     if: >-
       ${{ github.event.repository.private &&
       (github.ref == 'refs/heads/main' || github.ref_type == 'tag') }}
-    uses: Arm-Debug/github-workflow-wizardry/.github/workflows/blackduck-full-scan.yml@0ab5cc5e732cffa672c6a85e6ffed96a8c1af013
+    uses: Arm-Debug/github-workflow-wizardry/.github/workflows/blackduck-full-scan.yml@9782d5a19c7c2f41532f4872426e56b1a3d61d06
     with:
+      upload-source: ${{ github.event_name != 'workflow_dispatch' || inputs.upload-source }}
       project-version: ${{ github.ref_name }}
       source-ref: ${{ github.sha }}
       uv-dependencies: true
