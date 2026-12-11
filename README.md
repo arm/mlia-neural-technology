@@ -64,15 +64,9 @@ For upstream model formats, the compatible converter plugins are:
 
 The wheel requires CPython 3.12 (`>=3.12,<3.13`). On x86-64 Linux, it requires
 Ubuntu 24.04 or newer, or another distribution with glibc 2.39 or newer.
-Linux wheels use a `manylinux_2_39` platform tag so installers reject older
-glibc versions. Builds on newer glibc versions retain that higher minimum.
-The bundled native `vgfpy` extension also requires a matching CPython ABI.
-
-When upgrading from an older versioned wheel (`>=0.1.1,<=0.3.0`), the
-uninstallation of the older wheel may break your python environment's
-installation of the `ai-ml-sdk-vgf-library` package resulting in `import vgfpy`
-failing. This can be fixed by simply reinstalling the `ai-ml-sdk-vgf-library`
-package.
+NX uses an isolated VGF reader to decode models and prepare graph segments for
+the performance estimator. Capture profiling with a VGF model installs only the
+reader.
 
 Install into an environment that already contains `mlia`:
 

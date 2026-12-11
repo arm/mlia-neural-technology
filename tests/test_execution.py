@@ -6,12 +6,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from mlia.target.neural_technology.execution import validate_execution_profile
-
 from mlia.core.common import AdviceCategory
 from mlia.core.errors import ConfigurationError
 from mlia.runtime.transformer import RuntimeTransformer
 from mlia.utils.registry import Registry
+
+from mlia.target.neural_technology.execution import validate_execution_profile
 
 
 def profile_for(operations):
@@ -258,3 +258,31 @@ def test_validation_uses_execution_options(
         {category},
         SimpleNamespace(backend_config={"nx-performance-estimator": backend_options}),
     )
+
+
+def test_split_runtime_requires_reader():
+    with pytest.raises(ConfigurationError, match="vgf/read"):
+        validate_execution_profile(
+            profile_for({"nx/execute": "nx/3"}),
+            Path("model.vgf"),
+            {AdviceCategory.PERFORMANCE},
+        )
+    validate_execution_profile(
+        profile_for({"nx/execute": "nx/3", "vgf/read": "vgf-segments/1"}),
+        Path("model.vgf"),
+        {AdviceCategory.PERFORMANCE},
+    )
+
+
+def test_reader_paths_are_verified_before_estimation(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from mlia.backend.vgf_reader.client import read_segments
+
+    result = collected_result(tmp_path)
+    result["payload"]["segments"][0]["metadata"]["path"] = "/undeclared.vgf"
+    monkeypatch.setattr(
+        "mlia.backend.vgf_reader.client.invoke", Mock(return_value=result)
+    )
+    with pytest.raises(ConfigurationError, match="Undeclared model artifact"):
+        read_segments(tmp_path / "model.vgf", "execution")

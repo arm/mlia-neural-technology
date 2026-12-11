@@ -40,12 +40,11 @@ from mlia.backend.nx_performance_estimator.vgf import (
     GCPEVGFSegment,
     _segment_structural_source_operator_ids,
     _segment_structural_source_operator_names,
-    prepare_gcpe_compatible_vgfs,
 )
+from mlia.backend.vgf_reader.client import profiling_segments
 from mlia.nx_utils.boundaries.filesystem import (
     mapped_file_view,
     materialize_user_output_file,
-    temporary_directory,
 )
 from mlia.nx_utils.filesystem import is_etrecord_file
 from mlia.target.neural_technology.config import NeuralTechnologyConfiguration
@@ -307,10 +306,9 @@ def _select_with_vgf(
     capture: StructuredCapture,
     model_path: Path,
 ) -> tuple[list[_SelectedSegment], list[int]]:
-    with temporary_directory(prefix="mlia-vgf-segments-") as temp_dir:
-        vgf_segments = prepare_gcpe_compatible_vgfs(model_path, temp_dir)
-        segments = list(vgf_segments)
-        skipped = list(getattr(vgf_segments, "skipped_compute_segments", []))
+    vgf_segments = profiling_segments(model_path)
+    segments = list(vgf_segments)
+    skipped = list(getattr(vgf_segments, "skipped_compute_segments", []))
     if not segments:
         raise ConfigurationError("The supplied VGF contains no graph segments.")
     if any(not segment.spirv for segment in segments):

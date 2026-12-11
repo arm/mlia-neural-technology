@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: Copyright 2026, Arm Limited and/or its affiliates.
+# SPDX-License-Identifier: Apache-2.0
+
+[build-system]
+requires = ["hatchling", "uv-dynamic-versioning", "mlia>=0.14.2,<0.15.0"]
+build-backend = "hatchling.build"
+
+[project]
+license = "Apache-2.0"
+name = "mlia-runtime-vgf-reader"
+dynamic = ["version"]
+requires-python = ">=3.12,<3.13"
+dependencies = ["rich==13.7.1"]
+
+[tool.hatch.version]
+source = "uv-dynamic-versioning"
+
+[tool.hatch.build.targets.wheel]
+bypass-selection = true
+
+[tool.hatch.build.targets.wheel.force-include]
+"../../LICENSES/Apache-2.0.txt" = "mlia_runtime_assets/resources/licenses/Apache-2.0.txt"
+
+[tool.hatch.build.hooks.custom]
+path = "../package_hook.py"
+modules = ["mlia.backend.vgf_reader.worker"]
+
+[tool.uv-dynamic-versioning]
+vcs = "git"
+style = "pep440"
+dirty = true
+bump = true
+
+[tool.mlia.runtime]
+id = "arm/vgf-reader/public"
+label = "VGF reader"
+python = "3.12"
+architectures = ["x86_64"]
+
+[[tool.mlia.runtime.components]]
+name = "ai-ml-sdk-vgf-library"
+version = "0.10.0"
+
+[tool.mlia.runtime.operations."vgf/read"]
+label = "VGF reader"
+entrypoint = "mlia.backend.vgf_reader.worker:run"
+result_schema = "vgf-segments/1"

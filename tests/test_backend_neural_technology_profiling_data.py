@@ -114,7 +114,6 @@ def test_etrecord_accepts_standard_etdump_file_extensions(
     profiling_data = tmp_path / f"run{suffix}"
     profiling_data.write_bytes(b"dump")
     from mlia.core import output_schema as schema
-
     from mlia.core.performance import (
         MeasuredPerformanceMetrics,
         PerformanceObservations,
@@ -355,8 +354,7 @@ def _mock_vgf(
     skipped: list[int] | None = None,
 ) -> None:
     monkeypatch.setattr(
-        "mlia.backend.neural_technology_profiling_data.profiling."
-        "prepare_gcpe_compatible_vgfs",
+        "mlia.backend.neural_technology_profiling_data.profiling.profiling_segments",
         lambda *_args: GCPEVGFSegments(segments, skipped),
     )
 

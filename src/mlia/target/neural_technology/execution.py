@@ -7,16 +7,17 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from mlia.target.neural_technology.conversion import build_front_end_transform_request
-
 from mlia.core.common import AdviceCategory
 from mlia.core.errors import ConfigurationError
 from mlia.runtime.catalog import ExecutionProfile, selected_backends
 from mlia.runtime.transformer import select_runtime_transformer
 
+from mlia.target.neural_technology.conversion import build_front_end_transform_request
+
 if TYPE_CHECKING:
-    from mlia.backend.nx_performance_estimator.results import NXCollectedData
     from mlia.target.config import TargetProfile
+
+    from mlia.backend.nx_performance_estimator.results import NXCollectedData
 
 
 def validate_execution_profile(
@@ -30,13 +31,15 @@ def validate_execution_profile(
         raise ConfigurationError("Neural Technology runtime execution requires a model")
     suffix = Path(model).suffix.lower()
     if selected_backends(profile.data) == ["neural-technology-profiling-data"]:
-        if suffix not in {".etrecord", ".bin"} or categories != {
+        if suffix not in {".etrecord", ".bin", ".vgf"} or categories != {
             AdviceCategory.PERFORMANCE
         }:
             raise ConfigurationError(
-                "ExecuTorch profiling requires an ETRecord and performance analysis"
+                "Measured profiling requires a VGF or ETRecord and performance analysis"
             )
-        required = {"pytorch/read-artifacts": "executorch-artifacts/1"}
+        required = {"vgf/read": "vgf-segments/1"}
+        if suffix != ".vgf":
+            required["pytorch/read-artifacts"] = "executorch-artifacts/1"
     else:
         if suffix not in {
             ".tflite",
@@ -69,6 +72,12 @@ def validate_execution_profile(
         operation: definition.data["operations"][operation]["result_schema"]
         for operation, definition in profile.stages.values()
     }
+    if selected.get("nx/execute") == "nx/3":
+        required.update({"nx/execute": "nx/3", "vgf/read": "vgf-segments/1"})
+        if suffix != ".vgf":
+            required["nx/prepare"] = "nx-prepared/1"
+    if "vgf/read" in selected:
+        required["vgf/read"] = "vgf-segments/1"
     for operation, expected in required.items():
         if operation not in selected:
             raise ConfigurationError(
@@ -109,6 +118,8 @@ class NXRuntimeCollection:
 
     def collect(self, output_dir: Path) -> NXCollectedData:
         """Convert the input once, then execute the entire NX toolchain once."""
+        from mlia.runtime.session import current_session, invoke
+
         from mlia.backend.nx_performance_estimator.config import (
             NXPerformanceEstimatorConfig,
             get_nx_resource_dir,
@@ -118,8 +129,6 @@ class NXRuntimeCollection:
             get_front_end_output_subdir,
             transform_front_end_model,
         )
-
-        from mlia.runtime.session import invoke
 
         if self._result is not None:
             return self._result
@@ -137,17 +146,22 @@ class NXRuntimeCollection:
             options.get("compiler_config") or "default",
         )
         config.set_config_dir(get_nx_resource_dir())
-        result = invoke(
-            "nx/execute",
-            {
-                "model": str(model.resolve()),
-                "categories": sorted(
-                    category.name.lower() for category in self.categories
-                ),
-                "system_config": str(config.system_config),
-                "compiler_config": str(config.compiler_config),
-            },
-        )
+        payload = {
+            "model": str(model.resolve()),
+            "categories": sorted(category.name.lower() for category in self.categories),
+            "system_config": str(config.system_config),
+            "compiler_config": str(config.compiler_config),
+        }
+        session = current_session()
+        if session and any(
+            op == "nx/execute"
+            and definition.data["operations"][op]["result_schema"] == "nx/3"
+            for op, definition in session.profile.stages.values()
+        ):
+            result = _execute_with_reader(model, payload)
+        else:
+            # Historical profiles use a single nx/2 worker.
+            result = invoke("nx/execute", payload)
         collected = NXCollectedData.from_result(result)
         if (
             compatibility
@@ -159,3 +173,48 @@ class NXRuntimeCollection:
             )
         self._result = collected
         return collected
+
+
+def _execute_with_reader(model: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Join declared reader artifacts with the GCPE outputs in segment order."""
+    from mlia.runtime.session import invoke
+
+    from mlia.backend.vgf_reader.client import declared, read_segments
+
+    artifacts = []
+    operators = None
+    prepared_model = None
+    if model.suffix.lower() != ".vgf":
+        prepared = invoke("nx/prepare", payload)
+        prepared_model = declared(prepared, prepared["payload"]["model"], "model")
+        vgf = Path(declared(prepared, prepared["payload"]["vgf"], "model"))
+        operators = prepared["payload"]["tosa_operators"]
+        artifacts.extend(prepared["artifacts"])
+    else:
+        vgf = model
+    read = read_segments(vgf, "execution")
+    segments = read["payload"]["segments"]
+    if not segments:
+        raise ConfigurationError("No VGF graph segments found for NX execution")
+    estimated = invoke(
+        "nx/execute",
+        {
+            "models": [s["metadata"]["path"] for s in segments],
+            "compiler_config": payload["compiler_config"],
+            "system_config": payload["system_config"],
+        },
+    )
+    records = []
+    for segment, outputs in zip(segments, estimated["payload"]["outputs"], strict=True):
+        for kind in ("debug_database", "performance_database", "model_performance"):
+            declared(estimated, outputs[kind], kind)
+        records.append({**segment, "outputs": outputs})
+    return {
+        "payload": {
+            **read["payload"],
+            "model": prepared_model or read["payload"]["vgf"],
+            "tosa_operators": operators,
+            "segments": records,
+        },
+        "artifacts": artifacts + read["artifacts"] + estimated["artifacts"],
+    }

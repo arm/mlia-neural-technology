@@ -4,24 +4,23 @@
 
 from __future__ import annotations
 
-from array import array
 import json
-from pathlib import Path
 import struct
-from types import SimpleNamespace
+from array import array
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from mlia.backend.nx_performance_estimator.debug_info import SpirvDebugNameMap
-from mlia.backend.nx_performance_estimator.vgf import _decode_vgf
-from mlia.backend.nx_performance_estimator.vgf import _prepare_gcpe_compatible_vgfs
 from mlia.backend.nx_performance_estimator.vgf import (
+    _decode_vgf,
+    _prepare_gcpe_compatible_vgfs,
     _segment_structural_source_operator_ids,
     _segment_structural_source_operator_names,
+    _validate_gcpe_compatible_vgf,
 )
-from mlia.backend.nx_performance_estimator.vgf import _validate_gcpe_compatible_vgf
-from mlia.backend.nx_performance_estimator.vgf import prepare_gcpe_compatible_vgfs
 
 
 class _FakeModuleType:
@@ -463,14 +462,19 @@ def test_validate_gcpe_vgf_checks_descriptor_only_resources(
         _validate_gcpe_compatible_vgf(model, module)
 
 
-@pytest.mark.parametrize("dimension", [-1, -(2**63), 544])
-def test_validate_real_vgf_shape_dimensions(tmp_path: Path, dimension: int) -> None:
-    """Real encoder/decoder shapes follow the same rules as the published NSS VGF."""
-    vgfpy = pytest.importorskip(
-        "vgfpy", reason="Native reader is supplied by runtime bundles"
-    )
+@pytest.fixture
+def native_reader(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """Use the native binding staged for the reader runtime by the build."""
+    monkeypatch.syspath_prepend(Path(__file__).resolve().parents[1] / "runtime/inputs")
+    return pytest.importorskip("vgfpy")
 
-    from mlia.backend.nx_performance_estimator.vgf import validate_gcpe_compatible_vgf
+
+@pytest.mark.parametrize("dimension", [-1, -(2**63), 544])
+def test_validate_real_vgf_shape_dimensions(
+    tmp_path: Path, dimension: int, native_reader: ModuleType
+) -> None:
+    """Real encoder/decoder shapes follow the same rules as the published NSS VGF."""
+    vgfpy = native_reader
 
     source = tmp_path / "shape.vgf"
     encoder = vgfpy.CreateEncoder(123)
@@ -489,9 +493,9 @@ def test_validate_real_vgf_shape_dimensions(tmp_path: Path, dimension: int) -> N
 
     if dimension < 0:
         with pytest.raises(ValueError, match="shape-specialize"):
-            validate_gcpe_compatible_vgf(source)
+            _validate_gcpe_compatible_vgf(source, vgfpy)
     else:
-        validate_gcpe_compatible_vgf(source)
+        _validate_gcpe_compatible_vgf(source, vgfpy)
 
 
 def test_prepare_gcpe_compatible_vgfs_splits_multi_segment_vgf(
@@ -543,9 +547,10 @@ def test_prepare_gcpe_compatible_vgfs_skips_compute_segments(
 
 def test_real_multi_segment_vgf_splits_into_expected_single_segment_outputs(
     tmp_path: Path,
+    native_reader: ModuleType,
 ) -> None:
     """A generated real multi-segment VGF splits into valid single-segment outputs."""
-    from mlia._vendor.neural_technology import vgfpy
+    vgfpy = native_reader
 
     source = tmp_path / "generated_multi_graph.vgf"
 
@@ -576,7 +581,7 @@ def test_real_multi_segment_vgf_splits_into_expected_single_segment_outputs(
     with source.open("wb") as output:
         assert encoder.WriteTo(output)
 
-    segments = prepare_gcpe_compatible_vgfs(source, tmp_path / "segments")
+    segments = _prepare_gcpe_compatible_vgfs(source, tmp_path / "segments", vgfpy)
 
     assert [(segment.segment_index, segment.path.name) for segment in segments] == [
         (0, "generated_multi_graph_segment_0.vgf"),

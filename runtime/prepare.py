@@ -37,8 +37,10 @@ def prepare(
     spec.loader.exec_module(vendor)
     inputs = root / "runtime/inputs"
     inputs.mkdir(parents=True, exist_ok=True)
-    binding = vendor._build_vgfpy(root)
-    shutil.copyfile(binding, inputs / binding.name)
+    if package == "vgf-reader":
+        binding = vendor._build_vgfpy(root)
+        shutil.copyfile(binding, inputs / binding.name)
+        return
     directory = root / "src/mlia/_vendor/artifacts/nx-performance-estimator"
     digest, name = vendor._read_expected_sha256(directory / ".sha256.linux")
     archive = directory / name
@@ -59,9 +61,10 @@ def package_files(root: Path, package: str, architecture: str | None) -> dict[st
     licenses = (
         root / "src/mlia/_vendor/artifacts/nx-performance-estimator/license_terms"
     )
-    binding = next(inputs.glob("vgfpy*.so"))
+    if package == "vgf-reader":
+        (binding,) = inputs.glob("vgfpy*.so")
+        return {str(binding): binding.name}
     return {
-        str(binding): binding.name,
         str(
             inputs / "graph-compiler-performance-estimator"
         ): "mlia_runtime_assets/tools/graph-compiler-performance-estimator",

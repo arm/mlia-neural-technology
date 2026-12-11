@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import mlia.core.output_schema as schema
+from mlia.utils.misc import summarize_list
+
 from mlia.backend.nx_performance_estimator.debug_info import (
     SpirvDebugNameMap,
     read_vgf_spirv_debug_names,
@@ -24,7 +26,6 @@ from mlia.nx_utils.boundaries.filesystem import (
     mapped_file_view,
     write_user_output_binary,
 )
-from mlia.utils.misc import summarize_list
 
 vgfpy: Any = None  # Imported only when native VGF decoding is requested.
 
@@ -599,10 +600,7 @@ def _reader() -> Any:
     if vgfpy is None:
         import importlib
 
-        try:
-            vgfpy = importlib.import_module("mlia._vendor.neural_technology.vgfpy")
-        except ModuleNotFoundError:
-            vgfpy = importlib.import_module("vgfpy")
+        vgfpy = importlib.import_module("vgfpy")
     return vgfpy
 
 

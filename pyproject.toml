@@ -50,6 +50,7 @@ requires = [
     "cmake==4.4.3",
     "hatchling==1.32.4",
     "pybind11==3.1.0",
+    "tomlkit==0.14.0",
     "uv-dynamic-versioning==0.14.1"
 ]
 build-backend = "hatchling.build"
@@ -150,6 +151,7 @@ addopts = [
     "--cov=src/mlia/backend/nx_performance_estimator",
     "--cov=src/mlia/backend/neural_technology_profiling_data",
     "--cov=src/mlia/backend/tosa_flatbuffers",
+    "--cov=src/mlia/backend/vgf_reader",
     "--cov=src/mlia/nx_utils",
     "--cov=src/mlia/target/neural_technology",
     "--cov-report=term-missing",
@@ -167,6 +169,7 @@ worker = ["ai-ml-sdk-model-converter==0.10.0", "tosa-tools==2026.2.1"]
 test = [
     "cyclonedx-python-lib>=11,<12",
     "hatchling==1.32.4",
+    "tomlkit==0.14.0",
     {include-group = "worker"},
     "pytest==9.1.1",
     "pytest-cov==7.1.0",

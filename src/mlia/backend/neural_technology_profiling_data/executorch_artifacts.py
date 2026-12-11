@@ -10,31 +10,27 @@ from typing import Any
 
 from mlia.backend.executorch.execution import read_pte_artifact
 from mlia.core.errors import ConfigurationError
+from mlia.runtime.session import invoke
 
 from mlia.backend.neural_technology_profiling_data.executorch_source import (
     project_dataflow,
 )
-from mlia.backend.nx_performance_estimator.debug_info import (
-    read_spirv_debug_names_from_bytes,
+
+
+from mlia.nx_utils.boundaries.filesystem import (
+    temporary_directory,
+    write_user_output_bytes,
 )
-from mlia.backend.nx_performance_estimator.vgf import _decode_vgf, _segment_spirv
 
 
 def vgf_segment_operators(payload: bytes) -> dict[int, set[int]]:
-    """Index graph operation identities in each embedded VGF segment."""
-    # Load the vendored reader only when embedded VGF data needs decoding.
-    from mlia._vendor.neural_technology import vgfpy
-
-    decoded = _decode_vgf(memoryview(payload), vgfpy, Path("companion.vgf"))
+    """Index operation identities with the profiling profile's VGF reader."""
+    with temporary_directory(prefix="mlia-companion-vgf-") as directory:
+        model = directory / "companion.vgf"
+        write_user_output_bytes(model, payload)
+        result = invoke("vgf/read", {"model": str(model), "purpose": "operator-ids"})
     return {
-        index: {
-            int(value)
-            for value in read_spirv_debug_names_from_bytes(
-                _segment_spirv(decoded, index)
-            ).op_ext_inst_spirv_ids
-        }
-        for index in range(decoded.sequence.modelSequenceTableSize())
-        if decoded.sequence.getSegmentType(index) == vgfpy.ModuleType.Graph
+        int(i): set(map(int, ids)) for i, ids in result["payload"]["operators"].items()
     }
 
 

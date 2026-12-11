@@ -1,11 +1,7 @@
 # SPDX-FileCopyrightText: Copyright 2026, Arm Limited and/or its affiliates.
 # SPDX-License-Identifier: Apache-2.0
 
-# This file bundles a native build of the vgfpy module into the mlia-neural-technology wheel.
-# This is necessary because we need version 0.10.0 of this module to create 
-# VGFs with version 0.4.3 which is needed for our bundled GCPE version.
-# Newer versions emit VGF 0.5.0, which the bundled GCPE cannot read.
-# There is no upstream version 0.10.0 of vgfpy available, so we must bundle it.
+# Build the VGF reader binding paired with the public NX estimator.
 
 cmake_minimum_required(VERSION 3.28)
 project(mlia_neural_technology_native LANGUAGES C CXX)

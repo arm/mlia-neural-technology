@@ -5,12 +5,15 @@ SPDX-License-Identifier: Apache-2.0
 
 # NX runtime
 
-The package definition is [nx/pyproject.toml](nx/pyproject.toml).
-`nx/execute` accepts TOSA or VGF models and returns compatibility evidence and performance databases.
+The NX execution profiles pair the [VGF reader](vgf-reader/pyproject.toml)
+with the [NX estimator](nx/pyproject.toml). The reader supplies `vgf/read`,
+which decodes each graph segment with its pinned binding. The estimator supplies
+`nx/prepare` for TOSA conversion and `nx/execute` for running GCPE on the
+prepared segments. Both compatibility and performance consume the same results.
 
-`uv build` embeds the worker wheel in the plugin. MLIA installs it and its
-requirements in a separate environment on first use. Its version matches the
-plugin wheel. Update the package requirements and canonical vendor inputs when
-changing the toolchain.
+The [provider build hook](hatch_runtime.py) defines the shared stages and emits
+a standalone profile for each input pipeline. VGF capture profiling selects
+only the reader. ETRecord profiling also uses the PyTorch artifact reader.
 
-The worker implementation is [NX worker](../src/mlia/backend/nx_performance_estimator/worker.py).
+`uv build` embeds verified worker wheels and manifests in the frontend provider.
+MLIA installs each selected runtime in its own environment on first use.

@@ -16,6 +16,8 @@ from typing import Any, cast
 from unittest.mock import Mock
 from zipfile import ZipFile
 
+from runpy import run_path
+
 import pytest
 from mlia.core.errors import ConfigurationError
 from packaging import tags
@@ -214,9 +216,7 @@ def test_frontend_wheel_bundles_runtimes_without_toolchain_dependencies() -> Non
     ],
 )
 def test_linux_wheel_enforces_glibc_baseline(
-    hatch_build: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
     host_platform: str,
     wheel_platform: str,
 ) -> None:
@@ -231,13 +231,14 @@ def test_linux_wheel_enforces_glibc_baseline(
             ]
         ),
     )
-    assert hatch_build._linux_wheel_tag() == f"cp312-cp312-{wheel_platform}"
+    assert (
+        run_path(str(PROJECT_ROOT / "runtime/package_hook.py"))["_linux_wheel_tag"]()
+        == f"cp312-cp312-{wheel_platform}"
+    )
 
 
 def test_linux_wheel_rejects_non_glibc_builds(
-    hatch_build: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
 ) -> None:
     """A musl build cannot be advertised as compatible with glibc."""
     monkeypatch.setattr(
@@ -246,7 +247,7 @@ def test_linux_wheel_rejects_non_glibc_builds(
         lambda: iter([tags.Tag("cp312", "cp312", "musllinux_1_2_x86_64")]),
     )
     with pytest.raises(RuntimeError, match="glibc"):
-        hatch_build._linux_wheel_tag()
+        run_path(str(PROJECT_ROOT / "runtime/package_hook.py"))["_linux_wheel_tag"]()
 
 
 def test_build_vgfpy_configures_and_builds_pinned_source(
@@ -367,6 +368,8 @@ def test_runtime_hook_includes_multiple_versions(tmp_path: Path, target: str) ->
         str(tmp_path / "dist"),
         target,
     )
+    (tmp_path / "PKG-INFO").touch()
+    (tmp_path / "CMakeLists.txt").touch()
     for release in ("1", "2"):
         bundle = tmp_path / "src/mlia/resources/runtimes" / release
         bundle.mkdir(parents=True)
@@ -409,48 +412,6 @@ def test_runtime_hook_includes_multiple_versions(tmp_path: Path, target: str) ->
     archive.unlink()
     with pytest.raises(ConfigurationError, match="Missing wheel"):
         hook.initialize("0.0.0", {})
-
-
-@pytest.mark.parametrize("compatible", [True, False])
-def test_sdist_preserves_native_reader_tag(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compatible: bool
-) -> None:
-    """A prepared reader retains its original ABI/platform or rejects the host."""
-    spec = importlib.util.spec_from_file_location(
-        "runtime_build_hook", PROJECT_ROOT / "runtime/hatch_runtime.py"
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    monkeypatch.setattr(module, "runtime_resource_files", lambda *args: {})
-    original = tags.Tag("cp312", "cp312", "manylinux_2_39_x86_64")
-    host = original if compatible else tags.Tag("cp312", "cp312", "linux_aarch64")
-    monkeypatch.setattr(tags, "sys_tags", lambda: iter([host]))
-    (tmp_path / "PKG-INFO").touch()
-    (tmp_path / "CMakeLists.txt").touch()
-    (tmp_path / "hatch_build.py").write_text(
-        "def _linux_wheel_tag():\n    raise AssertionError('Do not retag a prepared reader')\n"
-    )
-    prepared = tmp_path / "src/mlia/_vendor/neural_technology"
-    prepared.mkdir(parents=True)
-    (prepared / "vgfpy.so").touch()
-    (prepared / "vgfpy-wheel-tag.txt").write_text(str(original))
-    hook = module.RuntimeBuildHook(
-        str(tmp_path),
-        {},
-        Mock(),
-        SimpleNamespace(name="mlia-neural-technology", version="0.1.0"),
-        str(tmp_path / "dist"),
-        "wheel",
-    )
-    build_data: dict[str, Any] = {}
-    if compatible:
-        hook.initialize("0.0.0", build_data)
-        assert build_data["tag"] == str(original)
-        assert not build_data["pure_python"]
-    else:
-        with pytest.raises(ValueError, match="incompatible with this build host"):
-            hook.initialize("0.0.0", build_data)
 
 
 @pytest.mark.parametrize("content", [b"", b"estimator"])

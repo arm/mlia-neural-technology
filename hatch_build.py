@@ -35,7 +35,6 @@ from cyclonedx.schema import OutputFormat, SchemaVersion
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 from hatchling.metadata.plugin.interface import MetadataHookInterface
 from packageurl import PackageURL
-from packaging import tags
 
 ENV_URLS = "VENDORED_ARTIFACTS_URLS"
 ENV_USER = "UV_INDEX_INTERNAL_USERNAME"
@@ -117,25 +116,6 @@ class MetadataHook(MetadataHookInterface):
 
 
 VGF_BUILD_DIR = Path(".native/build")
-MINIMUM_GLIBC = (2, 39)  # Ubuntu 24.04
-
-
-def _linux_wheel_tag() -> str:
-    """Preserve the native Python ABI and enforce the minimum Linux baseline."""
-    for tag in tags.sys_tags():
-        match = re.fullmatch(r"manylinux_(\d+)_(\d+)_(.+)", tag.platform)
-        if match:
-            # A newer build host may introduce newer glibc requirements.
-            # Never advertise a baseline older than that host supports.
-            major, minor = max(MINIMUM_GLIBC, (int(match[1]), int(match[2])))
-            return str(
-                tags.Tag(
-                    tag.interpreter,
-                    tag.abi,
-                    f"manylinux_{major}_{minor}_{match[3]}",
-                )
-            )
-    raise RuntimeError("Linux wheels must be built on a glibc-based system.")
 
 
 def _find_built_vgfpy(build_root: Path) -> Path:

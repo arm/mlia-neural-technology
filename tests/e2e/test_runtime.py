@@ -5,7 +5,7 @@
 import json
 import subprocess
 import sys
-from importlib.metadata import distributions
+from importlib.metadata import distribution, distributions
 from pathlib import Path
 
 
@@ -28,6 +28,8 @@ def test_runtime(model: Path, tmp_path: Path) -> None:
         "vgfpy",
     }
     assert not forbidden.intersection(before), "Use a clean frontend environment"
+    frontend_files = distribution("mlia-neural-technology").files or []
+    assert not any(path.name.startswith("vgfpy") for path in frontend_files)
     command = [
         str(Path(sys.executable).with_name("mlia")),
         "check",
