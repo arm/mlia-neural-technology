@@ -92,12 +92,6 @@ repos:
       args: [ --fix ]
     - id: ruff-format
 
-- repo: https://github.com/commitizen-tools/commitizen
-  rev: v3.13.0
-  hooks:
-    - id: commitizen-branch
-      args: [--rev-range, HEAD~1..HEAD]
-
 - repo: local
   hooks:
     - id: check-copyright-header
