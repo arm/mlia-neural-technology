@@ -188,7 +188,27 @@ breakdowns in milliseconds, with unavailable model-cycle and latency metrics
 when those cannot be measured. See [ETRecord and ETDump](etrecord.md) for cycle
 summaries, repeated executions, runtime statistics and mapping confidence.
 
-### Interpreting L1/cache write bytes
+### Interpreting memory traffic bytes
+
+In estimator mode, memory byte counts describe estimated transfers made while
+executing the compiled schedule. They are not tensor sizes, the amount of
+memory allocated, or the size of the model file. A layer breakdown can combine
+traffic for multiple Graph Compiler stripes or sections, so its DRAM reads can
+include input activations and other inputs such as weights. An input can also be
+fetched more than once when the schedule processes it in blocks. The performance
+model accounts for the fetched block shape, block count, and partial fetches;
+therefore `dram_read_bytes` need not equal the product of the model input's
+dimensions and element size. Compare that product with the input tensor size,
+not with the layer's total DRAM traffic. Likewise, a matching output size does
+not imply that the read counter should match the input size.
+
+For example, a `1 x 540 x 960 x 28` byte input contains 14,515,200 bytes.
+If a layer reports 37,409,712 DRAM read bytes, the difference is estimated
+traffic from the compiled access pattern, not evidence that the input tensor
+itself has that size. The exact contribution of each input and repeated fetch
+depends on the compiled schedule and memory configuration.
+
+#### L1/cache write bytes
 
 At model level, `cache_write_bytes` is the total estimated traffic passing
 through the L1 path. At layer-breakdown level, the corresponding metric is
@@ -203,8 +223,8 @@ following traffic as L1 writes:
   through L1.
 
 Consequently, an L1/cache write metric can be nonzero even when no output is
-stored in L1. Memory-level byte counters describe traffic through a path, not
-allocation or residency at that memory level.
+stored in L1. The same traffic interpretation applies to L1 reads: these
+counters do not establish where tensors are allocated or resident.
 
 ## Entity provenance
 
