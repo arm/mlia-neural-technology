@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TypeAlias
 
 import mlia.core.output_schema as schema
+from mlia.backend.nx_performance_estimator.statistics import NXOperatorPerformanceStats
 from mlia.backend.nx_performance_estimator.vgf import (
     for_each_collected_instruction,
     for_each_vgf_op,
@@ -704,3 +705,94 @@ def add_vgf_performance_advice(
     for segment_idx, state in segment_state.items():
         _add_skip_connection_advice(segment_idx, state, advice)
         _add_parallel_branch_advice(segment_idx, state, advice)
+
+
+def add_dram_traffic_advice(
+    chains: dict[str, NXOperatorPerformanceStats],
+    *,
+    coverage_percent: int = 50,
+    warning_percent: int = 40,
+) -> list[NXAdviceRecord]:
+    """Report NX chains covering the configured share of estimated DRAM traffic."""
+    positive: list[tuple[str, int, int, int]] = []
+    for chain_id, stats in chains.items():
+        dram = stats.memory.get("DRAM")
+        if not isinstance(dram, dict):
+            continue
+        read = dram.get("readBytes", 0)
+        write = dram.get("writeBytes", 0)
+        if not all(
+            isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            for value in (read, write)
+        ):
+            continue
+        if read + write == 0:
+            continue
+        cycles = dram.get("trafficCycles", 0)
+        positive.append((chain_id, read, write, cycles))
+
+    positive.sort(key=lambda item: (-(item[1] + item[2]), item[0]))
+    if not positive:
+        return []
+    total_bytes = sum(read + write for _, read, write, _ in positive)
+    selected = []
+    selected_bytes = 0
+    cutoff_bytes = 0
+    for item in positive:
+        traffic_bytes = item[1] + item[2]
+        if (
+            100 * selected_bytes >= coverage_percent * total_bytes
+            and traffic_bytes < cutoff_bytes
+        ):
+            break
+        selected.append(item)
+        selected_bytes += traffic_bytes
+        cutoff_bytes = traffic_bytes
+    warning_leader = (
+        len(positive) > 1
+        and positive[0][1] + positive[0][2] > positive[1][1] + positive[1][2]
+        and 100 * (positive[0][1] + positive[0][2]) >= warning_percent * total_bytes
+    )
+    summary_message = (
+        f"The top {len(selected)} of {len(positive)} NX chains account for "
+        f"{100 * selected_bytes / total_bytes:.1f}% of estimated NX chain "
+        "DRAM traffic."
+    )
+    records = [
+        NXAdviceRecord(
+            id="advice/memory/nx_dram_concentration",
+            category="performance",
+            severity="info",
+            message=summary_message,
+            affected_entity_ids=tuple(item[0] for item in selected),
+        )
+    ]
+    for index, (chain_id, read, write, cycles) in enumerate(selected):
+        if read >= 2 * write:
+            suggestion = "DRAM reads dominate; inspect weight and activation reuse."
+        elif 5 * write >= 4 * read:
+            if write > read:
+                difference = f"DRAM writes exceed reads by {write - read} bytes"
+            elif write < read:
+                difference = f"DRAM writes are {read - write} bytes below reads"
+            else:
+                difference = "DRAM writes equal reads"
+            suggestion = f"{difference}; inspect output and intermediate tensor sizes."
+        else:
+            suggestion = "Inspect data movement around this chain."
+        records.append(
+            NXAdviceRecord(
+                id=f"advice/memory/{chain_id}/dram_hotspot",
+                category="performance",
+                severity="warning" if index == 0 and warning_leader else "info",
+                message=(
+                    f"Chain {chain_id} accounts for "
+                    f"{100 * (read + write) / total_bytes:.1f}% of estimated "
+                    "NX chain DRAM traffic. GCPE estimated "
+                    f"DRAM traffic for this chain: {read} read bytes, "
+                    f"{write} write bytes, {cycles} traffic cycles. {suggestion}"
+                ),
+                entity_id=chain_id,
+            )
+        )
+    return records

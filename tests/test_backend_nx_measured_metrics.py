@@ -88,6 +88,9 @@ def test_nx_metrics_preserves_measured_cycles_and_separate_runtime_scope(
     assert all(item["mode"] == "measured" for item in output["results"])
     assert output["context"]["runtime_configuration"] == {"etrecord_method": "decode"}
     assert output["extensions"] == metrics.extensions
+    assert output["backends"][0]["configuration"] == {
+        "profiling_kind": "mixed-vgf-and-standard-etdump"
+    }
     assert output["model"]["format"] == "etrecord"
 
 

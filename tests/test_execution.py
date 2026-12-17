@@ -183,9 +183,13 @@ def test_analyzers_share_consistent_conversion(tmp_path, monkeypatch, categories
         converter,
     )
     monkeypatch.setattr("mlia.runtime.session.invoke", invoke)
+    monkeypatch.setattr(
+        "mlia.runtime.session.current_session",
+        lambda: SimpleNamespace(profile=profile_for({"nx/execute": "nx/2"})),
+    )
     collection = NXRuntimeCollection(
         tmp_path / "model.pt2",
-        {},
+        {"nx-performance-estimator": {}},
         categories,
     )
     first = collection.collect(tmp_path)
@@ -198,6 +202,128 @@ def test_analyzers_share_consistent_conversion(tmp_path, monkeypatch, categories
     assert request["categories"] == sorted(
         category.name.lower() for category in categories
     )
+
+
+def test_split_runtime_collection_executes_reader_segments(tmp_path, monkeypatch):
+    """An nx/3 profile sends VGF segment models to the selected executor."""
+    from unittest.mock import Mock
+
+    from mlia.target.neural_technology.execution import NXRuntimeCollection
+
+    read = collected_result(tmp_path)
+    output_artifacts = read["artifacts"][2:]
+    read["artifacts"] = read["artifacts"][:2]
+    outputs = read["payload"]["segments"][0]["outputs"]
+    read_segments = Mock(return_value=read)
+    invoke = Mock(
+        return_value={
+            "payload": {"outputs": [outputs]},
+            "artifacts": output_artifacts,
+        }
+    )
+    monkeypatch.setattr(
+        "mlia.runtime.session.current_session",
+        lambda: SimpleNamespace(
+            profile=profile_for({"nx/execute": "nx/3", "vgf/read": "vgf-segments/1"})
+        ),
+    )
+    monkeypatch.setattr("mlia.runtime.session.invoke", invoke)
+    monkeypatch.setattr("mlia.backend.vgf_reader.client.read_segments", read_segments)
+    model = tmp_path / "model.vgf"
+    collection = NXRuntimeCollection(
+        model, {"nx-performance-estimator": {}}, {AdviceCategory.PERFORMANCE}
+    )
+
+    collected = collection.collect(tmp_path)
+
+    assert collected.vgf == model
+    read_segments.assert_called_once_with(model, "execution")
+    invoke.assert_called_once_with(
+        "nx/execute",
+        {
+            "models": [str(model)],
+            "compiler_config": "default",
+            "system_config": "default",
+        },
+    )
+
+
+def test_split_runtime_collection_prepares_converted_model(tmp_path, monkeypatch):
+    """An nx/3 profile prepares non-VGF input before reading its segments."""
+    from unittest.mock import Mock, call
+
+    from mlia.target.neural_technology.execution import NXRuntimeCollection
+
+    model = tmp_path / "model.pt2"
+    converted = tmp_path / "converted.tosa"
+    vgf = tmp_path / "model.vgf"
+    read = collected_result(tmp_path)
+    output_artifacts = read["artifacts"][2:]
+    read["artifacts"] = read["artifacts"][:2]
+    outputs = read["payload"]["segments"][0]["outputs"]
+    prepared = {
+        "payload": {
+            "model": str(model),
+            "vgf": str(vgf),
+            "tosa_operators": {},
+        },
+        "artifacts": [
+            {"path": str(model), "kind": "model"},
+            {"path": str(vgf), "kind": "model"},
+        ],
+    }
+    read_segments = Mock(return_value=read)
+    invoke = Mock(
+        side_effect=[
+            prepared,
+            {"payload": {"outputs": [outputs]}, "artifacts": output_artifacts},
+        ]
+    )
+    monkeypatch.setattr(
+        "mlia.runtime.session.current_session",
+        lambda: SimpleNamespace(
+            profile=profile_for(
+                {
+                    "nx/prepare": "nx-prepared/1",
+                    "nx/execute": "nx/3",
+                    "vgf/read": "vgf-segments/1",
+                }
+            )
+        ),
+    )
+    monkeypatch.setattr("mlia.runtime.session.invoke", invoke)
+    monkeypatch.setattr("mlia.backend.vgf_reader.client.read_segments", read_segments)
+    monkeypatch.setattr(
+        "mlia.target.neural_technology.conversion.transform_front_end_model",
+        Mock(return_value=converted),
+    )
+    collection = NXRuntimeCollection(
+        model, {"nx-performance-estimator": {}}, {AdviceCategory.PERFORMANCE}
+    )
+
+    collected = collection.collect(tmp_path)
+
+    assert collected.model == model
+    read_segments.assert_called_once_with(vgf, "execution")
+    assert invoke.call_args_list == [
+        call(
+            "nx/prepare",
+            {
+                "model": str(converted),
+                "categories": ["performance"],
+                "system_config": "default",
+                "compiler_config": "default",
+            },
+        ),
+        call(
+            "nx/execute",
+            {
+                "models": [str(vgf)],
+                "compiler_config": "default",
+                "system_config": "default",
+            },
+        ),
+    ]
 
 
 def test_collection_rejects_undeclared_output(tmp_path):

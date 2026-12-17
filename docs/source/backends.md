@@ -64,6 +64,24 @@ mlia check my_model.tosa \
 | `--nx-performance-estimator.system-config` | Override the system configuration file |
 | `--nx-performance-estimator.compiler-config` | Override the graph-compiler configuration file |
 | `--nx-performance-estimator.skip-trivial-ops` | Exclude trivial TOSA operations (const, const_shape, etc.) from compatibility checks and accelerator operator percentages |
+| `--nx-performance-estimator.dram-coverage-percent` | Minimum combined share of NX chain DRAM traffic covered by reported chains (default: 50) |
+| `--nx-performance-estimator.dram-warning-percent` | Minimum share at which a unique leading chain receives a warning (default: 40) |
+
+The estimator reports DRAM traffic advice for the smallest set of NX chains
+that together account for at least the configured coverage percentage of
+estimated NX chain DRAM bytes.
+Chains tied at the cutoff are included. A separate informational summary gives
+the selected chains' combined share. Each chain has its own advice entry with
+its ID, share, read and write bytes, and estimated traffic cycles, including
+when another chain has identical traffic. A unique leader receives a
+warning when it accounts for at least the configured warning percentage of the
+positive NX chain traffic
+and at least one other chain has positive traffic. Other advice is informational.
+Both percentages accept whole numbers from 1 through 100. Set them on the
+command line with the options above or in a target profile under
+`config.backend.nx-performance-estimator` as `dram_coverage_percent` and
+`dram_warning_percent`. Command-line values override profile values. Both
+settings are optional and default to 50 and 40 respectively.
 
 `--nx-performance-estimator.skip-trivial-ops` is a boolean flag that takes no
 value and is disabled by default. It filters constants (`CONST`), shape constants

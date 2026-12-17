@@ -14,6 +14,7 @@ import mlia
 import mlia.core.output_schema as schema
 from mlia.backend.nx_performance_estimator.advice import (
     NXAdviceRecord,
+    add_dram_traffic_advice,
     add_vgf_performance_advice,
 )
 from mlia.backend.nx_performance_estimator.config import (
@@ -357,6 +358,8 @@ class NXPerformanceEstimatorPerformanceMetrics:
             if self.backend_config.compiler_config
             != NXPerformanceEstimatorConfig.DEFAULT
             else "default",
+            "dram_coverage_percent": self.backend_config.dram_coverage_percent,
+            "dram_warning_percent": self.backend_config.dram_warning_percent,
         }
 
     def _build_result_advice(
@@ -986,6 +989,13 @@ class NXPerformanceEstimatorPerformanceEstimator(
             segment_databases=segment_databases,
             performance_db_parser=perf_db_parser,
             warnings=warnings,
+        )
+        advice.extend(
+            add_dram_traffic_advice(
+                metrics.chain_performance_metrics,
+                coverage_percent=self.backend_config.dram_coverage_percent,
+                warning_percent=self.backend_config.dram_warning_percent,
+            )
         )
         metrics.advice = advice
         if warnings:

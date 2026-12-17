@@ -14,9 +14,314 @@ from mlia.backend.nx_performance_estimator.advice import (
     _conv2d_callback,
     _spirv_op_callback,
     _SpirvSegmentState,
+    add_dram_traffic_advice,
     add_vgf_performance_advice,
     detect_similar_parallel_branches,
 )
+from mlia.backend.nx_performance_estimator.config import NXPerformanceEstimatorConfig
+from mlia.backend.nx_performance_estimator.performance import (
+    NXPerformanceEstimatorPerformanceMetrics,
+    NXSegmentPerformanceEntities,
+)
+from mlia.backend.nx_performance_estimator.statistics import (
+    NXModelPerformanceStats,
+    NXOperatorPerformanceStats,
+)
+from mlia.core.output_rendering import check_report
+from mlia.core.output_validation import validate_standardized_output
+
+
+def _chain(read: int, write: int, cycles: int = 10) -> NXOperatorPerformanceStats:
+    return NXOperatorPerformanceStats(
+        op_id=[],
+        op_cycles=0,
+        total_cycles=cycles,
+        memory={
+            "DRAM": {
+                "readBytes": read,
+                "writeBytes": write,
+                "trafficCycles": cycles,
+            }
+        },
+        utilization=[],
+        operators=[],
+    )
+
+
+def _dram_advice(
+    chains: dict[str, NXOperatorPerformanceStats],
+) -> list[NXAdviceRecord]:
+    """Return chain entries separately from the concentration summary."""
+    return [
+        record
+        for record in add_dram_traffic_advice(chains)
+        if record.entity_id is not None
+    ]
+
+
+@pytest.mark.parametrize(
+    ("traffic", "expected_direction"),
+    [
+        ((20672, 8192), None),  # Generated baseline convolution.
+        ((135360, 131072), "writes"),  # Generated wide activation.
+        ((67680, 32768), "reads"),  # Generated branch and concat.
+        ((70000, 50000), "traffic"),
+    ],
+)
+def test_dram_advice_generated_model_shapes(
+    traffic: tuple[int, int], expected_direction: str | None
+) -> None:
+    """Every positive chain can contribute to concentration advice."""
+    records = _dram_advice({"chain/segment_0/1": _chain(*traffic)})
+    assert len(records) == 1
+    assert records[0].severity == "info"
+    if expected_direction:
+        record = records[0]
+        assert record.entity_id == "chain/segment_0/1"
+        assert record.category == "performance"
+        assert record.severity == "info"
+        assert expected_direction in record.message
+        assert str(traffic[0]) in record.message
+        assert str(traffic[1]) in record.message
+        assert "10 traffic cycles" in record.message
+        assert "estimated" in record.message
+        assert "100.0%" in record.message
+
+
+def test_dram_advice_selects_half_traffic_prefix_with_cutoff_ties() -> None:
+    """Select enough chains for half the bytes, including equal cutoff chains."""
+    chains = {f"chain/{i:02}": _chain(5, 5) for i in range(12)}
+    chains["chain/00"] = _chain(25, 25)
+    records = _dram_advice(chains)
+    assert [r.entity_id for r in records] == [
+        "chain/00",
+        "chain/01",
+        "chain/02",
+        "chain/03",
+        "chain/04",
+        "chain/05",
+        "chain/06",
+        "chain/07",
+        "chain/08",
+        "chain/09",
+        "chain/10",
+        "chain/11",
+    ]
+    assert all(r.severity == "info" for r in records)
+    assert (
+        "top 12 of 12 NX chains account for 100.0%"
+        in add_dram_traffic_advice(chains)[0].message
+    )
+    assert len({r.id for r in records}) == len(records)
+    assert records == _dram_advice(dict(reversed(list(chains.items()))))
+
+
+def test_dram_advice_does_not_warn_for_tied_leaders() -> None:
+    """Equal leaders are both selected and neither receives a warning."""
+    chains = {"chain/00": _chain(50, 0), "chain/01": _chain(50, 0)}
+
+    for ordered in (chains, dict(reversed(list(chains.items())))):
+        records = _dram_advice(ordered)
+        assert [record.entity_id for record in records] == ["chain/00", "chain/01"]
+        assert all(record.severity == "info" for record in records)
+
+
+def test_dram_advice_coverage_threshold_changes_selection_only() -> None:
+    """Coverage controls the selected prefix and includes cutoff ties."""
+    chains = {
+        "chain/0": _chain(40, 0),
+        "chain/1": _chain(20, 0),
+        "chain/2": _chain(20, 0),
+        "chain/3": _chain(20, 0),
+    }
+    low = add_dram_traffic_advice(chains, coverage_percent=40)
+    high = add_dram_traffic_advice(chains, coverage_percent=70)
+    assert low[0].affected_entity_ids == ("chain/0",)
+    assert high[0].affected_entity_ids == (
+        "chain/0",
+        "chain/1",
+        "chain/2",
+        "chain/3",
+    )
+    assert [record.severity for record in low[1:]] == ["warning"]
+    assert [record.severity for record in high[1:]] == [
+        "warning",
+        "info",
+        "info",
+        "info",
+    ]
+
+
+def test_dram_advice_warning_threshold_changes_severity_only() -> None:
+    """Warning percentage does not affect selection or tied-leader handling."""
+    chains = {
+        "chain/0": _chain(40, 0),
+        "chain/1": _chain(30, 0),
+        "chain/2": _chain(30, 0),
+    }
+    low = add_dram_traffic_advice(chains, warning_percent=40)
+    high = add_dram_traffic_advice(chains, warning_percent=41)
+    default = add_dram_traffic_advice(chains)
+    assert low[0].affected_entity_ids == high[0].affected_entity_ids
+    assert low[1].severity == "warning"
+    assert default[1].severity == "warning"
+    assert high[1].severity == "info"
+    tied = add_dram_traffic_advice(
+        {"chain/0": _chain(50, 0), "chain/1": _chain(50, 0)},
+        warning_percent=1,
+    )
+    assert all(record.severity == "info" for record in tied)
+
+
+def test_dram_advice_coverage_threshold_boundaries() -> None:
+    """The minimum selects a leader and 100% selects every positive chain."""
+    chains = {
+        "chain/0": _chain(60, 0),
+        "chain/1": _chain(30, 0),
+        "chain/2": _chain(10, 0),
+    }
+    minimum = add_dram_traffic_advice(chains, coverage_percent=1)
+    maximum = add_dram_traffic_advice(chains, coverage_percent=100)
+    assert minimum[0].affected_entity_ids == ("chain/0",)
+    assert maximum[0].affected_entity_ids == ("chain/0", "chain/1", "chain/2")
+
+
+def test_dram_advice_renders_equal_branch_chains_separately(tmp_path: Path) -> None:
+    """Equal branch traffic yields distinct findings and a separate summary."""
+    chains = {
+        "chain/segment_0/105": _chain(67680, 32768),
+        "chain/segment_0/101": _chain(37056, 32768),
+        "chain/segment_0/103": _chain(37056, 32768),
+    }
+    records = add_dram_traffic_advice(chains)
+    assert len(records) == 4
+    assert records[0].entity_id is None
+    assert records[0].affected_entity_ids == (
+        "chain/segment_0/105",
+        "chain/segment_0/101",
+        "chain/segment_0/103",
+    )
+    assert "top 3 of 3 NX chains account for 100.0%" in records[0].message
+    assert [record.entity_id for record in records[1:]] == list(
+        records[0].affected_entity_ids
+    )
+    assert all("top 3 of 3" not in record.message for record in records[1:])
+    assert len({record.message for record in records[1:]}) == 3
+
+    model = tmp_path / "branch.vgf"
+    model.write_bytes(b"test vgf")
+    model_stats = NXModelPerformanceStats(
+        compiled_size=1,
+        cache_cycles=0,
+        cache_read_bytes=0,
+        cache_write_bytes=0,
+        compute_cycles=0,
+        dram_cycles=0,
+        dram_read_bytes=0,
+        dram_write_bytes=0,
+        dram_footprint=0,
+        inference_time=1.0,
+        infs_per_sec=1.0,
+        total_cycles=10,
+    )
+    metrics = NXPerformanceEstimatorPerformanceMetrics(
+        backend_config=NXPerformanceEstimatorConfig("default", "default"),
+        performance_db_parser=None,
+        chain_performance_metrics=chains,
+        cascade_performance_metrics={},
+        model_performance_stats=model_stats,
+        segment_entities=[NXSegmentPerformanceEntities(0, "graph", list(chains), [])],
+        advice=records,
+    )
+    output = metrics.to_standardized_output(model)
+    validate_standardized_output(output)
+    advice = output["results"][0]["advice"]
+    assert len(advice) == 4
+    assert advice[0]["affected_entity_ids"] == list(records[0].affected_entity_ids)
+    assert [item["affected_entity_ids"] for item in advice[1:]] == [
+        [chain_id] for chain_id in records[0].affected_entity_ids
+    ]
+    report = check_report(output, tmp_path).plain
+    assert report.count("Affects:") == 4
+    assert report.count("chain/segment_0/101") >= 2
+    assert report.count("chain/segment_0/103") >= 2
+
+
+def test_dram_advice_ignores_missing_and_zero_counters() -> None:
+    """Measured profiles and empty GCPE rows cannot produce a hotspot."""
+    internal = _chain(100000, 100000)
+    internal.memory = {"Internal": internal.memory["DRAM"]}
+    assert _dram_advice({"internal": internal, "empty": _chain(0, 0)}) == []
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, True, "100"])
+def test_dram_advice_excludes_invalid_byte_counters(value: object) -> None:
+    """Invalid counters do not contribute to traffic shares or selection."""
+    invalid = _chain(100, 0)
+    invalid.memory["DRAM"]["readBytes"] = value
+    records = _dram_advice({"invalid": invalid, "valid": _chain(1, 0)})
+    assert [record.entity_id for record in records] == ["valid"]
+    assert "100.0%" in records[0].message
+
+
+def test_dram_advice_warns_only_for_majority_leader() -> None:
+    """A unique leader moving at least half the valid bytes gets a warning."""
+    chains = {"chain/0": _chain(3, 2), "chain/1": _chain(2, 1), "chain/2": _chain(1, 0)}
+    chains["chain/zero"] = _chain(0, 0)
+    records = _dram_advice(chains)
+    assert len(records) == 1
+    assert records[0].entity_id == "chain/0"
+    assert records[0].severity == "warning"
+    assert "55.6%" in records[0].message
+
+
+def test_dram_advice_keeps_modest_leader_informational() -> None:
+    """A leader can stand out relative to a tail without owning half the bytes."""
+    chains = {"chain/0": _chain(4, 0)}
+    chains.update({f"chain/{i}": _chain(1, 0) for i in range(1, 9)})
+    records = _dram_advice(chains)
+    assert records[0].severity == "info"
+    assert "33.3%" in records[0].message
+
+
+def test_dram_advice_reports_small_chains_and_multiple_segments() -> None:
+    """Traffic share uses positive NX chains across graph segments."""
+    records = _dram_advice(
+        {
+            "chain/segment_0/1": _chain(100, 0),
+            "chain/segment_1/2": _chain(50, 0),
+            "chain/segment_1/3": _chain(50, 0),
+        }
+    )
+    assert [record.entity_id for record in records] == ["chain/segment_0/1"]
+    assert records[0].severity == "warning"
+    assert "50.0%" in records[0].message
+
+
+def test_dram_advice_direction_uses_relative_reads_and_writes() -> None:
+    """Direction remains useful for chains below the former byte floor."""
+    assert "DRAM reads dominate" in _dram_advice({"chain/1": _chain(2, 0)})[0].message
+    assert (
+        "DRAM writes equal reads" in _dram_advice({"chain/1": _chain(1, 1)})[0].message
+    )
+
+
+@pytest.mark.parametrize(
+    "read,write,expected_difference",
+    [
+        (1, 100000, "DRAM writes exceed reads by 99999 bytes"),
+        (100000, 90000, "DRAM writes are 10000 bytes below reads"),
+        (100000, 100000, "DRAM writes equal reads"),
+    ],
+)
+def test_dram_write_advice_states_byte_difference(
+    read: int, write: int, expected_difference: str
+) -> None:
+    """The write advice describes the direction and size of the byte gap."""
+    message = _dram_advice({"chain/1": _chain(read, write)})[0].message
+
+    assert expected_difference in message
+    assert "inspect output and intermediate tensor sizes" in message
 
 
 @pytest.mark.parametrize("segments", [[], [0], [0, 0, 1]])

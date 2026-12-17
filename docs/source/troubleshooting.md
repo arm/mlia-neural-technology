@@ -152,6 +152,26 @@ main issue looks like:
 That framing usually points you toward the right evidence much faster than
 reading every output field equally.
 
+The NX Performance Estimator reports DRAM traffic advice for the smallest set
+of positive-traffic NX chains accounting for at least the configured coverage
+percentage of their combined estimated DRAM reads and writes (50% by default).
+Chains tied at the cutoff are included. A
+separate summary gives their combined share; each selected chain gets its own
+entry with its ID, share, read bytes, write bytes, and traffic cycles. A unique
+leading chain gets a warning when it meets the independently configured warning
+percentage (40% by default) and at least one other chain has positive traffic.
+Other advice is informational. Set the optional whole-number percentages from
+1 through 100 with `--nx-performance-estimator.dram-coverage-percent` and
+`--nx-performance-estimator.dram-warning-percent`, or with the corresponding
+`dram_coverage_percent` and `dram_warning_percent` keys in the target profile's
+`config.backend.nx-performance-estimator` section. Command-line values take
+precedence.
+These values come from GCPE estimates, not measured DRAM counters. A chain may
+combine several lowered operations, so its traffic cannot always be attributed
+to one original TFLite operation. Profiling data without DRAM counters does not
+produce this advice. For partial NX placement, the percentages cover NX chains
+only and exclude EE traffic.
+
 ## Escalation path
 
 If you are unsure whether the problem belongs here or in a converter package:

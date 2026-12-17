@@ -105,7 +105,9 @@ def test_collection_converts_and_executes_only_once(
     collected = SimpleNamespace(tosa_ops={})
     monkeypatch.setattr(NXCollectedData, "from_result", Mock(return_value=collected))
     collection = NXRuntimeCollection(
-        model, {}, {AdviceCategory.COMPATIBILITY, AdviceCategory.PERFORMANCE}
+        model,
+        {"nx-performance-estimator": {}},
+        {AdviceCategory.COMPATIBILITY, AdviceCategory.PERFORMANCE},
     )
     assert collection.collect(tmp_path) is collected
     assert collection.collect(tmp_path) is collected
@@ -127,6 +129,61 @@ def test_collection_converts_and_executes_only_once(
         assert converter.call_args.kwargs["emit_debug_info"] is True
 
 
+def test_compatibility_only_collection_omits_dram_settings(monkeypatch, tmp_path):
+    """Compatibility analysis can use a profile without DRAM advice settings."""
+    from mlia.backend.nx_performance_estimator.results import NXCollectedData
+
+    transformed = tmp_path / "converted.tosa"
+    converter = Mock(return_value=transformed)
+    monkeypatch.setattr(
+        "mlia.target.neural_technology.conversion.transform_front_end_model",
+        converter,
+    )
+    invoke = Mock(return_value={"payload": {}, "artifacts": []})
+    monkeypatch.setattr("mlia.runtime.session.invoke", invoke)
+    collected = SimpleNamespace(tosa_ops={})
+    monkeypatch.setattr(NXCollectedData, "from_result", Mock(return_value=collected))
+    collection = NXRuntimeCollection(
+        tmp_path / "model.tflite", {}, {AdviceCategory.COMPATIBILITY}
+    )
+
+    assert collection.collect(tmp_path) is collected
+    converter.assert_called_once()
+    invoke.assert_called_once()
+    assert invoke.call_args.args[1]["categories"] == ["compatibility"]
+
+
+@pytest.mark.parametrize(
+    "categories",
+    [
+        {AdviceCategory.PERFORMANCE},
+        {AdviceCategory.COMPATIBILITY, AdviceCategory.PERFORMANCE},
+    ],
+)
+def test_collection_runs_without_dram_options(monkeypatch, tmp_path, categories):
+    """Performance analysis can convert and execute with existing profiles."""
+    from mlia.backend.nx_performance_estimator.results import NXCollectedData
+
+    transformed = tmp_path / "converted.tosa"
+    converter = Mock(return_value=transformed)
+    invoke = Mock(return_value={"payload": {}, "artifacts": []})
+    monkeypatch.setattr(
+        "mlia.target.neural_technology.conversion.transform_front_end_model",
+        converter,
+    )
+    monkeypatch.setattr("mlia.runtime.session.invoke", invoke)
+    collected = SimpleNamespace(tosa_ops={})
+    monkeypatch.setattr(NXCollectedData, "from_result", Mock(return_value=collected))
+    collection = NXRuntimeCollection(
+        tmp_path / "model.tflite",
+        {},
+        categories,
+    )
+    assert collection.collect(tmp_path) is collected
+    converter.assert_called_once()
+    invoke.assert_called_once()
+
+
 def test_incomplete_operator_evidence_rejected(monkeypatch, tmp_path):
     """Compatibility cannot silently lose TOSA operator evidence."""
     from mlia.backend.nx_performance_estimator.results import NXCollectedData
@@ -138,7 +195,9 @@ def test_incomplete_operator_evidence_rejected(monkeypatch, tmp_path):
         Mock(return_value=SimpleNamespace(tosa_ops=None)),
     )
     collection = NXRuntimeCollection(
-        tmp_path / "model.tosa", {}, {AdviceCategory.COMPATIBILITY}
+        tmp_path / "model.tosa",
+        {"nx-performance-estimator": {}},
+        {AdviceCategory.COMPATIBILITY},
     )
     with pytest.raises(ConfigurationError, match="omitted TOSA operator facts"):
         collection.collect(tmp_path)

@@ -133,6 +133,11 @@ class NXRuntimeCollection:
         if self._result is not None:
             return self._result
         options = self.backend_config.get("nx-performance-estimator", {})
+        config = NXPerformanceEstimatorConfig(
+            options.get("system_config") or "default",
+            options.get("compiler_config") or "default",
+        )
+        config.set_config_dir(get_nx_resource_dir())
         compatibility = AdviceCategory.COMPATIBILITY in self.categories
         model = self.model
         if model.suffix.lower() in {".tflite", ".pt2", ".pte"}:
@@ -141,11 +146,6 @@ class NXRuntimeCollection:
                 output_dir / (get_front_end_output_subdir(model) or ""),
                 **_conversion_options(model, options),
             )
-        config = NXPerformanceEstimatorConfig(
-            options.get("system_config") or "default",
-            options.get("compiler_config") or "default",
-        )
-        config.set_config_dir(get_nx_resource_dir())
         payload = {
             "model": str(model.resolve()),
             "categories": sorted(category.name.lower() for category in self.categories),
@@ -153,15 +153,23 @@ class NXRuntimeCollection:
             "compiler_config": str(config.compiler_config),
         }
         session = current_session()
-        if session and any(
-            op == "nx/execute"
-            and definition.data["operations"][op]["result_schema"] == "nx/3"
-            for op, definition in session.profile.stages.values()
-        ):
-            result = _execute_with_reader(model, payload)
-        else:
-            # Historical profiles use a single nx/2 worker.
-            result = invoke("nx/execute", payload)
+        execute_schema = (
+            next(
+                (
+                    definition.data["operations"][operation]["result_schema"]
+                    for operation, definition in session.profile.stages.values()
+                    if operation == "nx/execute"
+                ),
+                None,
+            )
+            if session is not None
+            else None
+        )
+        result = (
+            _execute_with_reader(model, payload)
+            if execute_schema == "nx/3"
+            else invoke("nx/execute", payload)
+        )
         collected = NXCollectedData.from_result(result)
         if (
             compatibility

@@ -12,7 +12,10 @@ from unittest.mock import MagicMock
 import pytest
 
 import mlia.core.output_schema as schema
-from mlia.backend.nx_performance_estimator.advice import NXAdviceRecord
+from mlia.backend.nx_performance_estimator.advice import (
+    NXAdviceRecord,
+    add_dram_traffic_advice,
+)
 from mlia.backend.nx_performance_estimator.config import (
     NXPerformanceEstimatorConfig,
 )
@@ -493,6 +496,23 @@ def test_estimation_reports_only_available_nx_performance(
         assert not result.get("warnings")
 
 
+def test_direct_estimator_accepts_config_without_dram_settings(tmp_path: Path) -> None:
+    """Advice settings do not gate direct performance estimation."""
+    options = {
+        "system_config": "default",
+        "compiler_config": "default",
+    }
+    estimator = NXPerformanceEstimatorPerformanceEstimator(
+        tmp_path,
+        {"nx-performance-estimator": options},
+        {},
+        collection=MagicMock(),
+    )
+    assert (
+        estimator.backend_config.system_config == NXPerformanceEstimatorConfig.DEFAULT
+    )
+
+
 @pytest.mark.parametrize("positional_class", ["segment", "metrics"])
 def test_main_positional_constructors_preserve_standardized_output(
     tmp_path: Path, positional_class: str
@@ -657,7 +677,8 @@ def test_nx_performance_estimator_performance_estimator(
 
 
 def test_nx_performance_estimator_prefixes_subgraph_ids_with_segment_and_kind(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Raw debug DB ids should be namespaced by segment and subgraph kind."""
     advice_mock = MagicMock()
@@ -665,11 +686,22 @@ def test_nx_performance_estimator_prefixes_subgraph_ids_with_segment_and_kind(
         "mlia.backend.nx_performance_estimator.performance.add_vgf_performance_advice",
         advice_mock,
     )
+    dram_advice_mock = MagicMock(wraps=add_dram_traffic_advice)
+    monkeypatch.setattr(
+        "mlia.backend.nx_performance_estimator.performance.add_dram_traffic_advice",
+        dram_advice_mock,
+    )
     stats_chain = NXOperatorPerformanceStats(
         op_id=["0"],
         op_cycles=4500,
         total_cycles=5000,
-        memory={},
+        memory={
+            "DRAM": {
+                "readBytes": 135360,
+                "writeBytes": 131072,
+                "trafficCycles": 500,
+            }
+        },
         utilization=[],
         operators=[
             {
@@ -768,6 +800,8 @@ def test_nx_performance_estimator_prefixes_subgraph_ids_with_segment_and_kind(
             "nx-performance-estimator": {
                 "system_config": "default",
                 "compiler_config": "default",
+                "dram_coverage_percent": 75,
+                "dram_warning_percent": 60,
             }
         },
         {},
@@ -776,10 +810,18 @@ def test_nx_performance_estimator_prefixes_subgraph_ids_with_segment_and_kind(
     metrics = estimator.estimate(model)
 
     assert set(metrics.chain_performance_metrics) == {"chain/segment_0/5300"}
+    assert dram_advice_mock.call_args.kwargs == {
+        "coverage_percent": 75,
+        "warning_percent": 60,
+    }
     advice_mock.assert_called_once_with(
         tmp_path / "segment.vgf", [], instructions=collection.instructions[model]
     )
-    assert metrics.advice == []
+    assert len(metrics.advice) == 2
+    assert metrics.advice[0].affected_entity_ids == ("chain/segment_0/5300",)
+    assert metrics.advice[1].entity_id == "chain/segment_0/5300"
+    assert "DRAM writes" in metrics.advice[1].message
+    assert "100.0%" in metrics.advice[1].message
     assert set(metrics.cascade_performance_metrics) == {"cascade/segment_0/9114"}
     assert metrics.segment_entities == [
         NXSegmentPerformanceEntities(
@@ -792,6 +834,28 @@ def test_nx_performance_estimator_prefixes_subgraph_ids_with_segment_and_kind(
             ],
         )
     ]
+    model.write_bytes(b"test vgf")
+    output = metrics.to_standardized_output(
+        model_path=model,
+        backend_name="nx-performance-estimator",
+        target_config={"target": "neural-accelerator"},
+    )
+    validate_standardized_output(output)
+    assert "dram_hotspot_min_kib" not in output["backends"][0]["configuration"]
+    assert "dram_outlier_min_chains" not in output["backends"][0]["configuration"]
+    assert len(output["results"][0].get("advice", [])) == 2
+    assert all(
+        item["affected_entity_ids"] == ["chain/segment_0/5300"]
+        for item in output["results"][0]["advice"]
+    )
+    assert (
+        "top 1 of 1 NX chains account for 100.0%"
+        in output["results"][0]["advice"][0]["message"]
+    )
+    assert (
+        "Chain chain/segment_0/5300 accounts for"
+        in output["results"][0]["advice"][1]["message"]
+    )
 
 
 def test_nx_performance_estimator_keeps_enable_quantization_out_of_config(
@@ -971,6 +1035,14 @@ def test_nx_performance_metrics_to_standardized_output(
     backend = output["backends"][0]
     assert backend["id"] == "nx-performance-estimator"
     assert backend["name"] == "Neural Accelerator (NX) Performance Estimator"
+    assert backend["configuration"]["dram_coverage_percent"] == 50
+    assert backend["configuration"]["dram_warning_percent"] == 40
+
+    mock_config.dram_coverage_percent = 75
+    mock_config.dram_warning_percent = 60
+    customized = perf_metrics.to_standardized_output(model_file)
+    assert customized["backends"][0]["configuration"]["dram_coverage_percent"] == 75
+    assert customized["backends"][0]["configuration"]["dram_warning_percent"] == 60
 
     # Target/component checks
     components = output["target"]["components"]
