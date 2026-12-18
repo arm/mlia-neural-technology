@@ -29,6 +29,11 @@
     <p class="mlia-eyebrow">Start here · Arm Learning Path</p><h2 id="learning-title">{{ landing.learningTitle }}</h2><p>{{ landing.learningDescription }}</p>
   </div>{{ link(landing.learning, 'Follow the step-by-step guide', 'primaryButton') }}</section>
   {% endif %}
+  {% if landing.bestPractices %}
+  <section class="mlia-learningPath" aria-labelledby="best-practices-title"><div>
+    <p class="mlia-eyebrow">Arm developer guide</p><h2 id="best-practices-title">{{ landing.bestPracticesTitle }}</h2><p>{{ landing.bestPracticesDescription }}</p>
+  </div>{{ link(landing.bestPractices, 'Read the best practices guide', 'primaryButton') }}</section>
+  {% endif %}
   <section class="mlia-analysisSection" aria-labelledby="focus-title">
     <div class="mlia-analysisHeader"><p class="mlia-eyebrow">{{ 'Inside the analysis' if is_core else landing.category }}</p><h2 id="focus-title">{{ 'One model. Three perspectives.' if is_core else 'Work with ' ~ landing.title ~ '.' }}</h2></div>
     {% if is_core %}<div class="mlia-analysisBody"><div class="mlia-heroVisual"><div class="mlia-visualLabel"><span></span> MLIA / COMMAND LINE</div><div class="mlia-analysisConsole"><p class="mlia-consoleTitle">Discover your environment</p><pre><code>{{ landing.discoveryExample }}</code></pre><p class="mlia-consoleNote">Available checks depend on your installed plugins and backends.</p></div></div>{% endif %}

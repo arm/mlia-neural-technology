@@ -27,6 +27,11 @@ Follow this hands-on guide to install the plugin, analyze quantized MobileNet
 models, check operator compatibility, and interpret NX Performance Estimator
 reports.
 
+## Arm developer guide
+
+The [Arm GPUs with a Neural Accelerator Best Practices Developer Guide](https://support.arm.com/documentation/112431/0100/Introduction)
+covers neural graphics workload design, performance, accuracy, tooling, and deployment.
+
 ## Documentation Map
 
 - [Target profiles](target_profiles.md)

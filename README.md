@@ -27,6 +27,11 @@ The package is distributed as `mlia-neural-technology` and contributes:
 > is a hands-on guide to installing the plugin, analyzing quantized MobileNet
 > models, checking operator compatibility, and interpreting performance estimates.
 
+> Arm developer guide
+>
+> [Arm GPUs with a Neural Accelerator Best Practices Developer Guide](https://support.arm.com/documentation/112431/0100/Introduction)
+> covers neural graphics workload design, performance, accuracy, tooling, and deployment.
+
 ## Table of Contents
 
 - [Overview](#overview)

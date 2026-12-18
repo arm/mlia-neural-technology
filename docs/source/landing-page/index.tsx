@@ -50,6 +50,19 @@ export default function Home(): ReactElement {
             </SiteLink>
           </section>
           <section
+            className={styles.learningPath}
+            aria-labelledby="best-practices-title"
+          >
+            <div>
+              <p className={styles.eyebrow}>Arm developer guide</p>
+              <h2 id="best-practices-title">{landing.bestPracticesTitle}</h2>
+              <p>{landing.bestPracticesDescription}</p>
+            </div>
+            <SiteLink className={styles.primaryButton} to={landing.bestPractices}>
+              Read the best practices guide
+            </SiteLink>
+          </section>
+          <section
             className={styles.analysisSection}
             aria-labelledby="focus-title"
           >

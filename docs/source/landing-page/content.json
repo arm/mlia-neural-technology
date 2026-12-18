@@ -25,6 +25,9 @@
   "learningTitle": "Estimate performance for Arm Mali with Neural Technology",
   "learningDescription": "Install the plugin, analyze quantized MobileNet models, check operator compatibility, and interpret performance estimates.",
   "learning": "https://learn.arm.com/learning-paths/mobile-graphics-and-gaming/mlia-nx-performance-estimator/",
+  "bestPracticesTitle": "Arm GPUs with a Neural Accelerator Best Practices Developer Guide",
+  "bestPracticesDescription": "Design neural graphics workloads and optimize neural network performance and accuracy for Arm Mali GPUs with a Neural Accelerator.",
+  "bestPractices": "https://support.arm.com/documentation/112431/0100/Introduction",
   "repository": "https://github.com/arm/mlia-neural-technology",
   "guides": [
     {
