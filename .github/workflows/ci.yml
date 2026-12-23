@@ -188,3 +188,25 @@ jobs:
           name: runtime-smoke
           path: runtime-smoke
           if-no-files-found: ignore
+
+  notebooks:
+    name: Neural Technology API walkthrough
+    permissions:
+      contents: read
+    uses: Arm-Debug/github-workflow-wizardry/.github/workflows/execute-notebooks.yml@3f663207b44ace4d8a722b4e29bc22a966d2ced9
+    with:
+      notebooks: |
+        [
+          {
+            "path": "docs/source/neural_technology_api_walkthrough.ipynb",
+            "validation": "docs/source/neural_technology_api_walkthrough_validation.py"
+          }
+        ]
+      setup-command: |
+        export MLIA_RUNTIME_HOME="$NOTEBOOK_WORK_DIR/runtimes"
+        echo "MLIA_RUNTIME_HOME=$MLIA_RUNTIME_HOME" >> "$GITHUB_ENV"
+        sudo apt-get update
+        sudo apt-get install -y python3-dev
+        uv pip install ".[executorch,torch]" --torch-backend=cpu
+        mlia backend install nx-performance-estimator --accept-eula --noninteractive
+    secrets: inherit
