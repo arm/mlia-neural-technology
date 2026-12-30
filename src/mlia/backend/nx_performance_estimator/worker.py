@@ -78,8 +78,10 @@ def _prepare_model(
         )
 
         model = local
+        converter_input = source
         if "compatibility" in categories:
             model = prepare_tosa_model(local, output)
+            converter_input = model
             facts = (
                 read_tosa_mlir_ops(model)
                 if model.suffix == ".tosamlir"
@@ -98,7 +100,7 @@ def _prepare_model(
             [
                 str(Path(sys.executable).parent / "model-converter"),
                 "-i",
-                str(model),
+                str(converter_input),
                 "-o",
                 str(vgf),
                 "--emit-debug-info",
